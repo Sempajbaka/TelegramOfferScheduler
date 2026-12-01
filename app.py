@@ -1448,15 +1448,15 @@ class Window(QMainWindow):
         if self.schedule_operation and self.schedule_reports:
             self.show_schedule_reports()
             self.tabs.setCurrentWidget(self.schedule_summary.parentWidget())
-        schedule_failed = self.schedule_operation and any(r.get('error') for r in self.schedule_reports.values())
+        failed_groups = sum(bool(r.get('error')) for r in self.schedule_reports.values()) if self.schedule_operation else 0
         summary = result.get('done', '')
-        if schedule_failed:
-            summary += '\nПодробности ошибок по группам — во вкладке «Расписание».'
+        if failed_groups:
+            summary += f'\nГрупп с ошибками: {failed_groups}. Подробности — во вкладке «Расписание».'
         self.progress_label.setText(('Остановлено: ' + result['error']) if 'error' in result else
-                                    'Есть ошибки. Подробности — во вкладке «Расписание».' if schedule_failed else
+                                    'Есть ошибки. Подробности — во вкладке «Расписание».' if failed_groups else
                                     'Операция завершена. Подробности — в журнале и соответствующем списке.')
         if 'error' in result or 'done' in result:
-            title = 'Операция остановлена' if 'error' in result else 'Есть ошибки' if schedule_failed else 'Операция завершена'
+            title = 'Операция остановлена' if 'error' in result else 'Есть ошибки' if failed_groups else 'Операция завершена'
             self.notify_windows(title, result.get('error') or summary)
         if 'preflight' in result:
             self.preview.setPlainText('\n\n'.join(result['preflight']) or 'Выберите группы для проверки.')
@@ -1627,7 +1627,7 @@ class Window(QMainWindow):
             self.filter_queue()
         if 'done' in result:
             self.log(result['done'])
-            if schedule_failed:
+            if failed_groups:
                 QMessageBox.warning(self, 'Завершено с ошибками', summary)
             else:
                 QMessageBox.information(self, 'Готово', summary)

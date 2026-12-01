@@ -782,8 +782,7 @@ class Engine:
                                                     confirmed=confirmed[ident], total=remaining[ident]))
                 if single_chat or self.network_stalled or getattr(exc, 'code', None) == 401:
                     raise
-        failures = sum(report.get('error', False) for report in reports)
-        return {'done': f'Подтверждено слотов: {self.completed} из {self.total}. Групп с ошибками: {failures}.',
+        return {'done': f'Подтверждено слотов: {self.completed} из {self.total}.',
                 'schedule_reports': reports}
 
     async def _resume_impl(self, chats, only_stamp=None, context=None):

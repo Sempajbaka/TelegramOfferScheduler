@@ -134,6 +134,8 @@ class GuiTests(unittest.TestCase):
                 self.app.processEvents()
 
     def test_schedule_failures_stay_visible_above_successes(self):
+        from unittest.mock import patch
+
         with TemporaryDirectory() as folder:
             window = Window(Path(folder))
             try:
@@ -146,7 +148,9 @@ class GuiTests(unittest.TestCase):
                 for report in (success, failure):
                     window.receive_progress({'chat': report['chat'], 'status': report['status'], 'schedule_report': report})
                 window.schedule_operation = True
-                window.result({'schedule_reports': [success, failure]})
+                with patch('app.QMessageBox.warning') as warning:
+                    window.result({'done': 'Подтверждено слотов: 3 из 3.', 'schedule_reports': [success]})
+                self.assertIn('Групп с ошибками: 1.', warning.call_args.args[2])
                 summary = window.schedule_summary.toPlainText()
                 self.assertEqual(window.tabs.tabText(window.tabs.currentIndex()), '4. Расписание')
                 self.assertLess(summary.index('Вторая (ID -2)'), summary.index('Первая (ID -1)'))
