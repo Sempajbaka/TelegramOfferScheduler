@@ -290,10 +290,74 @@ class UpgradeEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.store.jobs(-1)[0]['template_id'], 'A')
         self.assertFalse(any(isinstance(r, functions.messages.EditMessageRequest) for r in self.engine.client.requests))
 
+    async def test_second_batch_only_prepares_newly_added_groups(self):
+        from storage import Store
+
+        await self.create([self.chats[0]], count=3)
+        original = list(self.engine.client.queues[-1])
+        self.engine.store.db.close()
+        self.engine.store = Store(self.path / 'progress.sqlite3')
+        self.engine.client.requests.clear()
+
+        result = await self.engine.prepare(self.chats, {'A': 'Different', 'B': 'Offer B'},
+                                           int(time.time()) + 600, DAY, 5, 1)
+        self.assertEqual([plan['chat'] for plan in result['plan']], [-2])
+        self.assertTrue(result['schedule_reports'][0]['skipped'])
+        await self.engine.execute()
+        requests = [r for r in self.engine.client.requests if hasattr(r, 'peer')]
+        self.assertTrue(all(utils.get_peer_id(r.peer) == -2 for r in requests))
+        self.assertEqual(self.engine.client.queues[-1], original)
+        self.assertEqual(len(self.engine.client.queues[-2]), 5)
+
+    async def test_failed_chat_reports_reason_and_slot_other_chat_completes(self):
+        await self.engine.prepare(self.chats, {'A': 'Offer A', 'B': 'Offer B'},
+                                  int(time.time()) + 600, DAY, 3, 1)
+        stamp = self.engine.plan[0]['slots'][0]
+        self.engine.client.wait_once = errors.ChatWriteForbiddenError(request=None)
+
+        result = await self.engine.execute()
+        reports = {report['chat']: report for report in result['schedule_reports']}
+        failure = reports[-2]
+        self.assertTrue(failure['error'])
+        self.assertEqual(failure['title'], 'Two')
+        self.assertEqual(failure['stamp'], stamp)
+        self.assertEqual(failure['confirmed'], 0)
+        self.assertEqual(failure['total'], 3)
+        self.assertIn('Нет права', failure['status'])
+        self.assertEqual(len(self.engine.client.queues[-1]), 3)
+        self.assertTrue(all(job['state'] == 'pending' for job in self.engine.store.jobs(-2)))
+
+        result = await self.engine.prepare(self.chats, {'A': 'Offer A', 'B': 'Offer B'},
+                                           int(time.time()) + 600, DAY, 3, 1)
+        self.assertEqual(result['plan'], [])
+        incomplete = next(report for report in result['schedule_reports'] if report['chat'] == -2)
+        self.assertIn('Продолжить сохранённый план', incomplete['status'])
+        await self.engine.resume(self.chats)
+        self.assertEqual(len(self.engine.client.queues[-2]), 3)
+        self.assertEqual(len(self.engine.client.queues[-1]), 3)
+
+    async def test_failed_preparation_and_stale_preview_keep_other_groups_available(self):
+        self.engine.client.read_error_chat = -1
+        result = await self.engine.prepare(self.chats, {'A': 'Offer A', 'B': 'Offer B'},
+                                           int(time.time()) + 600, DAY, 2, 1)
+        self.assertEqual([plan['chat'] for plan in result['plan']], [-2])
+        self.assertTrue(result['schedule_reports'][0]['error'])
+
+        self.engine.client.read_error_chat = None
+        await self.engine.prepare(self.chats, {'A': 'Offer A', 'B': 'Offer B'},
+                                  int(time.time()) + 600, DAY, 2, 1)
+        self.engine.client.read_error_chat = -1
+        result = await self.engine.execute()
+        self.assertEqual(len(self.engine.client.queues[-2]), 2)
+        self.assertEqual(self.engine.store.jobs(-1), [])
+        failure = next(report for report in result['schedule_reports'] if report['chat'] == -1)
+        self.assertTrue(failure['error'])
+        self.assertEqual(failure['phase'], 'Проверка перед созданием')
+
     async def test_queue_refill_preserves_existing_messages(self):
         await self.create([self.chats[0]])
         old = self.engine.client.queues[-1][0]
-        await self.engine.prepare([self.chats[0]], {'A': 'Offer A'}, int(time.time())+600, DAY, 90, 1)
+        await self.engine.prepare([self.chats[0]], {'A': 'Offer A'}, int(time.time())+600, DAY, 90, 1, include_existing=True)
         self.assertEqual(sum(len(p['slots']) for p in self.engine.plan), 89)
         self.assertEqual(self.engine.client.queues[-1], [old])
 
@@ -303,7 +367,7 @@ class UpgradeEngineTests(unittest.IsolatedAsyncioTestCase):
         old = self.engine.client.queues[-1][0]
         self.assertEqual(len(self.engine.client.queues[-1]), 1)
         self.engine.test_mode = False
-        await self.engine.prepare([self.chats[0]], {'A': 'Offer A'}, int(time.time())+600, DAY, 100, 1)
+        await self.engine.prepare([self.chats[0]], {'A': 'Offer A'}, int(time.time())+600, DAY, 100, 1, include_existing=True)
         self.assertEqual(len(self.engine.plan[0]['slots']), 89)
         await self.engine.execute()
         queue = self.engine.client.queues[-1]

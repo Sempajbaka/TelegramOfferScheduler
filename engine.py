@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import json
+import logging
 import time
 from datetime import datetime, timezone
 
@@ -22,12 +23,15 @@ class Stopped(Exception):
     pass
 
 
+SCHEDULE_ERRORS = (ValueError, errors.RPCError, TimeoutError, ConnectionError)
+
+
 def error_description(exc):
     name = type(exc).__name__
     if getattr(exc, 'message', '') == 'CUSTOM_EMOJI_INVALID':
         name = 'CustomEmojiInvalidError'
     messages = {
-        'TimeoutError': 'Telegram не ответил за отведённое время. Операция остановлена, прогресс сохранён. Результат начатой отправки может быть неизвестен: перед продолжением обновите очередь.',
+        'TimeoutError': 'Telegram не ответил за отведённое время. Если отправка уже началась, её результат может быть неизвестен. Перед продолжением обновите очередь.',
         'ScheduleTooMuchError': 'Достигнут лимит серверной очереди. Подтверждённые сообщения сохранены.',
         'ChatWriteForbiddenError': 'Нет права публиковать в этой группе.',
         'ChatAdminRequiredError': 'Для операции не хватает прав в группе.',
@@ -50,7 +54,15 @@ def error_description(exc):
         'EntitiesTooLongError': 'Telegram отклонил количество или размер элементов форматирования.',
         'EntityBoundsInvalidError': 'Telegram отклонил границы форматирования. Импортируйте исходное сообщение заново.',
     }
-    return messages.get(name, f'{name}: операция остановлена. Проверьте соединение, права и очередь Telegram. Прогресс сохранён.')
+    if name in messages:
+        return messages[name]
+    server_error = getattr(exc, 'message', '')
+    if (isinstance(exc, errors.RPCError) and isinstance(server_error, str)
+            and server_error.isascii() and server_error.isidentifier() and server_error.isupper()):
+        return f'Telegram вернул ошибку {server_error} (код {exc.code}).'
+    if isinstance(exc, ConnectionError):
+        return 'Соединение с Telegram прервалось. Если запрос на создание уже начался, проверьте очередь перед продолжением.'
+    return f'{name}: операция остановлена. Проверьте соединение, права и очередь Telegram. Прогресс сохранён.'
 
 
 def capability():
@@ -96,12 +108,20 @@ class Engine:
     def report_progress(self, **fields):
         self.progress({'completed': self.completed, 'total': self.total, 'unit': self.progress_unit, **fields})
 
+    def schedule_report(self, chat, phase, status, **details):
+        ident = chat['id']
+        title = chat.get('title', str(ident))
+        report = dict(chat=ident, title=title, phase=phase, status=status, **details)
+        self.log(f'{title} (ID {ident}) • {phase} • {status}')
+        self.report_progress(chat=ident, title=title, status=status, schedule_report=report)
+        return report
+
     async def network(self, factory, label='Запрос Telegram', cancellable=True, timeout=None):
         if self.network_stalled and cancellable:
             raise Stopped('Предыдущий запрос не завершил отмену. Перезапустите приложение перед продолжением.')
         if cancellable:
             self.check_cancel()
-        self.log(f'{label}: ожидание ответа (не более {timeout or self.request_timeout:g} с)')
+        logging.info('%s: ожидание ответа (не более %g с)', label, timeout or self.request_timeout)
         self.report_progress(phase='Ответ Telegram', wait_until=0)
         task = asyncio.ensure_future(factory())
         deadline = time.monotonic() + (timeout or self.request_timeout)
@@ -568,7 +588,7 @@ class Engine:
             self.log(f'Чат {chat}: сервер изменил очередь; выполните синхронизацию. Отправок в полученном событии: {len(sent or [])}.')
         elif isinstance(update, types.UpdateNewScheduledMessage):
             chat = utils.get_peer_id(update.message.peer_id)
-            self.log(f'Чат {chat}: новая или изменённая отложка ID {update.message.id}; требуется сверка очереди.')
+            logging.info('Чат %s: новая или изменённая отложка ID %s.', chat, update.message.id)
 
     def peer(self, chat):
         if chat not in self.entities:
@@ -602,7 +622,7 @@ class Engine:
         if repeat and not self.premium:
             raise ValueError('Ежедневный повтор требует Telegram Premium. Выберите разовый режим явно.')
 
-    async def prepare(self, chats, text, start, repeat, cap, pause):
+    async def prepare(self, chats, text, start, repeat, cap, pause, include_existing=False):
         self.plan = []
         self.pause = max(1, min(60, float(pause)))
         await self.account()
@@ -610,43 +630,75 @@ class Engine:
         if isinstance(text, str):
             validate_text(text)
         now = int(time.time())
-        output = []
+        if start < now + 60 or start >= now + DAY:
+            raise ValueError('Начало должно быть от +1 минуты до +24 часов')
+        output, reports = [], []
+        self.completed, self.total = 0, len(chats)
+        self.progress_unit = 'групп обработано'
+        phase = 'Подготовка плана'
         for chat in chats:
-            template_id = chat.get('template_id')
-            names = template_names(chat) if isinstance(text, dict) else [template_id]
-            contents = []
-            for name in names:
-                value, formatting = parse_offer(text.get(name, '') if isinstance(text, dict) else text)
-                contents.append({'template_id': name, 'text': value, 'entities': encode(formatting)})
-            offer, entities = contents[0]['text'], decode(contents[0]['entities'])
-            if not chat.get('allowed'):
-                raise ValueError(f"{chat['title']}: подтвердите разрешение администратора")
-            slow = await self.slowmode(chat['id'])
-            interval = interval_seconds(slow, chat['manual'], self.margin)
-            remote = await self.history(chat['id'])
-            old = self.store.jobs(chat['id'])
-            if old:
-                active = [j for j in old if j['state'] not in ('deleted', 'cancelled')]
-                if self.store.pending_creation(chat['id']) or any(j['repeat'] != repeat or not any(j['text'] == c['text'] and (j.get('entities') or '[]') == c['entities'] for c in contents) for j in active):
-                    raise ValueError(f"{chat['title']}: уже есть локальный план с другим текстом/режимом или незавершёнными слотами. Используйте обновление шаблона либо «Продолжить».")
-                _, issues = self.sync(chat['id'], remote)
-                if issues:
-                    raise ValueError(f"{chat['title']}: часть локальных слотов не сопоставлена с сервером. Сначала проверьте очередь и связи.")
-            occupied = [int(m.date.timestamp()) for m in remote]
-            first = max(start, await self.earliest(chat['id'], interval))
-            slots = make_slots(first, now, interval, occupied, max(0, cap - len(remote)), allowed=lambda stamp: within_window(stamp, chat))
-            if self.test_mode:
-                slots = slots[:1]
-            output.append({**chat, 'chat': chat['id'], 'slots': slots, 'text': offer,
-                           'repeat': repeat, 'test_mode': self.test_mode, 'entities': encode(entities), 'interval': interval, 'snapshot': snapshot(remote),
-                           'slow': slow, 'existing': len(remote)})
-            offset = len([j for j in old if j['state'] not in ('deleted', 'cancelled')])
-            output[-1]['slot_contents'] = {str(stamp): contents[(offset+i) % len(contents)] for i,stamp in enumerate(slots)}
-        if not any(p['slots'] for p in output):
-            raise ValueError('Нет свободных слотов с учётом интервалов и выбранного предела очереди')
+            self.check_cancel()
+            ident = chat['id']
+            self.report_progress(chat=ident, title=chat['title'], phase=phase)
+            jobs = self.store.jobs(ident)
+            active = [j for j in jobs if j['state'] not in ('deleted', 'cancelled')]
+            if any(j['state'] != 'verified' for j in active):
+                self.completed += 1
+                reports.append(self.schedule_report(chat, phase, 'Есть незавершённый план. Используйте «Продолжить сохранённый план».', skipped=True))
+                continue
+            if active and not include_existing:
+                self.completed += 1
+                reports.append(self.schedule_report(chat, phase, 'Пропущено — ранее уже создан план.', skipped=True))
+                continue
+            try:
+                plan = await self._plan_chat(chat, text, start, repeat, cap, now, jobs, active)
+            except SCHEDULE_ERRORS as exc:
+                self.completed += 1
+                reports.append(self.schedule_report(chat, phase, str(exc) if isinstance(exc, ValueError) else error_description(exc), error=True))
+                if len(chats) == 1 or self.network_stalled or getattr(exc, 'code', None) == 401:
+                    raise
+                continue
+            self.completed += 1
+            if plan['slots']:
+                output.append(plan)
+                reports.append(self.schedule_report(chat, phase, f"Подготовлено новых слотов: {len(plan['slots'])}"))
+            else:
+                reports.append(self.schedule_report(chat, phase, 'Нет свободных слотов с учётом интервалов и предела очереди.', skipped=True))
+        self.mutation_limit([p['chat'] for p in output], sum(len(p['slots']) for p in output))
         self.plan = output
-        self.mutation_limit([p['chat'] for p in output if p['slots']], sum(len(p['slots']) for p in output))
-        return {'plan': output}
+        return {'plan': output, 'schedule_reports': reports}
+
+    async def _plan_chat(self, chat, text, start, repeat, cap, now, jobs, active):
+        if not chat.get('allowed'):
+            raise ValueError('Подтвердите разрешение администратора групп.')
+        names = template_names(chat) if isinstance(text, dict) else [chat.get('template_id')]
+        contents = []
+        for name in names:
+            value, formatting = parse_offer(text.get(name, '') if isinstance(text, dict) else text)
+            contents.append({'template_id': name, 'text': value, 'entities': encode(formatting)})
+        ident = chat['id']
+        slow = await self.slowmode(ident)
+        interval = interval_seconds(slow, chat['manual'], self.margin)
+        remote = await self.history(ident)
+        if active:
+            offers = {(c['text'], c['entities']) for c in contents}
+            if any(j['state'] != 'verified' or j['repeat'] != repeat or
+                   (j['text'], j.get('entities') or '[]') not in offers for j in active):
+                raise ValueError('Уже есть локальный план с другим текстом, режимом или незавершёнными слотами. '
+                                 'Используйте обновление шаблона либо «Продолжить сохранённый план».')
+            _, issues = self.sync(ident, remote)
+            if issues:
+                raise ValueError('Часть локальных слотов не сопоставлена с сервером. Сначала проверьте очередь и связи.')
+        occupied = [int(m.date.timestamp()) for m in remote]
+        saved_stamps = {j['stamp'] for j in jobs}
+        first = max(start, await self.earliest(ident, interval))
+        slots = make_slots(first, now, interval, occupied, max(0, cap - len(remote)),
+                           allowed=lambda stamp: stamp not in saved_stamps and within_window(stamp, chat))
+        if self.test_mode:
+            slots = slots[:1]
+        return {**chat, 'chat': ident, 'slots': slots, **contents[0], 'repeat': repeat, 'test_mode': self.test_mode,
+                'interval': interval, 'snapshot': snapshot(remote), 'slow': slow, 'existing': len(remote),
+                'slot_contents': {str(stamp): contents[(len(active) + i) % len(contents)] for i, stamp in enumerate(slots)}}
 
     @staticmethod
     def future(stamp):
@@ -658,60 +710,81 @@ class Engine:
             raise ValueError('Сначала подготовьте предварительный просмотр')
         await self.account()
         self.mutation_limit([p['chat'] for p in self.plan if p['slots']], sum(len(p['slots']) for p in self.plan))
+        ready, reports = [], []
         for p in self.plan:
-            self.repeat_guard(p['repeat'])
-            if snapshot(await self.history(p['chat'])) != p['snapshot']:
-                raise ValueError('Очередь изменилась после просмотра. Подготовьте план заново.')
-            if interval_seconds(await self.slowmode(p['chat']), p['manual'], self.margin) != p['interval']:
-                raise ValueError('Slow mode изменился. Подготовьте план заново.')
-            if p['slots']:
+            phase = 'Проверка перед созданием'
+            self.report_progress(chat=p['chat'], title=p['title'], phase=phase)
+            try:
+                self.repeat_guard(p['repeat'])
+                if snapshot(await self.history(p['chat'])) != p['snapshot']:
+                    raise ValueError('Очередь изменилась после просмотра. Подготовьте план заново.')
+                if interval_seconds(await self.slowmode(p['chat']), p['manual'], self.margin) != p['interval']:
+                    raise ValueError('Slow mode изменился. Подготовьте план заново.')
                 self.future(p['slots'][0])
-        self.store.add_plan(self.plan)
-        result = await self.resume(self.plan)
+            except SCHEDULE_ERRORS as exc:
+                reports.append(self.schedule_report(p, phase, str(exc) if isinstance(exc, ValueError) else error_description(exc), error=True))
+                if len(self.plan) == 1 or self.network_stalled or getattr(exc, 'code', None) == 401:
+                    raise
+                continue
+            ready.append(p)
+        self.check_cancel()
+        self.store.add_plan(ready)
         self.plan = []
-        return result
+        return await self._create_schedule(ready, reports, single_chat=len(ready) == 1 and not reports)
 
     async def resume(self, chats):
         await self.account()
+        return await self._create_schedule(chats, [], single_chat=len(chats) == 1)
+
+    async def _create_schedule(self, chats, reports, single_chat):
         work = []
+        remaining = {}
+        confirmed = {}
         for config in chats:
-            for job in self.store.jobs(config.get('chat', config['id'])):
-                if job['state'] not in ('verified', 'deleted', 'cancelled'):
-                    work.append((job['stamp'], config))
+            ident = config['id']
+            jobs = self.store.jobs(ident)
+            pending = [job for job in jobs if job['state'] not in ('verified', 'deleted', 'cancelled')]
+            remaining[ident] = len(pending)
+            confirmed[ident] = 0
+            work.extend((job['stamp'], config) for job in pending)
+            if not pending:
+                reports.append(self.schedule_report(config, 'Продолжение плана', 'Нет незавершённых слотов.', skipped=True))
         if work:
             self.mutation_limit([c['id'] for _, c in work], len(work))
         self.completed, self.total = 0, len(work)
         self.progress_unit = 'подтверждено'
-        reports = {c['id']: {'chat': c['id'], 'status': 'создание завершено'} for c in chats}
         blocked, context = set(), {}
+        phase = 'Создание и проверка слота'
         # Populate earliest slots across all selected chats first. Finishing all
         # 90 slots of chat A before starting B could make B's first dates expire.
         for stamp, config in sorted(work, key=lambda pair: (pair[0], pair[1]['id'])):
-            if config['id'] in blocked:
+            ident = config['id']
+            if ident in blocked:
                 continue
             try:
-                self.report_progress(chat=config['id'], title=config.get('title', str(config['id'])), phase='Создание')
+                self.report_progress(chat=ident, title=config.get('title', str(ident)), phase=phase, slot=stamp)
                 await self._resume_impl([config], only_stamp=stamp, context=context)
                 self.completed += 1
-                jobs = self.store.jobs(config['id'])
-                active = [j for j in jobs if j['state'] not in ('deleted', 'cancelled')]
-                status = f"Подтверждено {sum(j['state'] == 'verified' for j in active)} из {len(active)}"
-                reports[config['id']]['status'] = status
-                self.report_progress(chat=config['id'], status=status)
-            except Stopped:
+                confirmed[ident] += 1
+                status = f'Подтверждено {confirmed[ident]} из {remaining[ident]}'
+                if confirmed[ident] == remaining[ident]:
+                    reports.append(self.schedule_report(config, phase, status))
+                else:
+                    self.report_progress(chat=ident, status=status)
+            except Stopped as exc:
+                self.schedule_report(config, phase, str(exc), stamp=stamp, skipped=True,
+                                     confirmed=confirmed[ident], total=remaining[ident])
                 raise
-            except (ValueError, errors.RPCError) as exc:
-                self.report_progress(chat=config['id'], status=str(exc) if isinstance(exc, ValueError) else error_description(exc))
-                if len(chats) == 1:
-                    raise
+            except SCHEDULE_ERRORS as exc:
                 message = str(exc) if isinstance(exc, ValueError) else error_description(exc)
-                blocked.add(config['id'])
-                reports[config['id']] = {'chat': config['id'], 'status': message, 'error': True}
-                self.log(f"Группа {config['id']}: {message}")
-        reports = list(reports.values())
-        failures = sum(bool(r.get('error')) for r in reports)
-        return {'done': f'Обработано групп: {len(reports)}. Ошибок: {failures}. Подтверждённые слоты не дублируются.',
-                'chat_reports': reports}
+                blocked.add(ident)
+                reports.append(self.schedule_report(config, phase, message, error=True, stamp=stamp,
+                                                    confirmed=confirmed[ident], total=remaining[ident]))
+                if single_chat or self.network_stalled or getattr(exc, 'code', None) == 401:
+                    raise
+        failures = sum(report.get('error', False) for report in reports)
+        return {'done': f'Подтверждено слотов: {self.completed} из {self.total}. Групп с ошибками: {failures}.',
+                'schedule_reports': reports}
 
     async def _resume_impl(self, chats, only_stamp=None, context=None):
         context = {} if context is None else context
@@ -756,7 +829,7 @@ class Engine:
                             schedule_date=datetime.fromtimestamp(j['stamp'], timezone.utc), no_webpage=True, entities=decode(j.get('entities')))
                 if j['repeat']:
                     args['schedule_repeat_period'] = j['repeat']
-                self.log(f"Чат {chat}: создание слота {datetime.fromtimestamp(j['stamp']):%d.%m %H:%M}, повтор {j['repeat']}")
+                logging.info('Чат %s: создание слота %s, повтор %s с', chat, j['stamp'], j['repeat'])
                 try:
                     async def send():
                         return await self.rpc(functions.messages.SendMessageRequest(**args), lambda: self.future(j['stamp']),
@@ -784,10 +857,11 @@ class Engine:
         actual = getattr(msg, 'schedule_repeat_period', None) or 0
         ok = actual == job['repeat'] and msg.message == job['text'] and same_entities(msg, job.get('entities'))
         self.store.update(chat, job['stamp'], message_id=msg.id, server_stamp=int(msg.date.timestamp()),
-                          sync_state='связано' if ok else 'конфликт', state='verified' if ok else 'unverified')
+                          sync_state='связано' if ok else 'конфликт', state='verified' if ok else 'unverified',
+                          error=None if ok else 'Telegram вернул другой текст, форматирование или повтор')
         if not ok:
             raise ValueError('Повтор, текст или форматирование (включая кастомные эмодзи) НЕ подтверждены сервером. Проверьте сообщение в очереди Telegram. Работа остановлена без повторной отправки.')
-        self.log(f'Подтверждено сервером: чат {chat}, ID {msg.id}, повтор {actual} с')
+        logging.info('Подтверждено сервером: чат %s, ID %s, повтор %s с', chat, msg.id, actual)
 
     async def queues(self, chats):
         # One finite pass per explicitly requested chat; never fan out to saved profiles.
@@ -861,18 +935,20 @@ class Engine:
     async def preflight(self, chats, templates, start, repeat, cap, pause):
         reports = []
         self.plan = []
+        self.pause = max(1, min(60, float(pause)))
         await self.account()
+        self.repeat_guard(repeat)
+        now = int(time.time())
         for chat in chats:
             self.check_cancel()
             try:
                 rights = await self.write_access(chat['id'])
-                result = await self.prepare([chat], templates, start, repeat, cap, pause)
-                p = result['plan'][0]
+                jobs = self.store.jobs(chat['id'])
+                active = [j for j in jobs if j['state'] not in ('deleted', 'cancelled')]
+                p = await self._plan_chat(chat, templates, start, repeat, cap, now, jobs, active)
                 reports.append(f"{chat['title']}: {rights}; в очереди {p['existing']}; можно подготовить {len(p['slots'])}; интервал {p['interval']//60} мин. Фактическую квоту подтвердит Telegram при создании.")
             except (ValueError, errors.RPCError) as exc:
                 reports.append(f"{chat['title']}: НЕ ГОТОВО — {str(exc) if isinstance(exc, ValueError) else error_description(exc)}")
-            finally:
-                self.plan = []
         return {'preflight': reports}
 
     async def write_access(self, chat):

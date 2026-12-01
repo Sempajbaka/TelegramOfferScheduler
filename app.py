@@ -11,7 +11,7 @@ import qrcode
 from pathlib import Path
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QThread, Signal, QDateTime, QLockFile, QTimeZone, QTimer, QTime
+from PySide6.QtCore import Qt, QThread, Signal, QDateTime, QLockFile, QSignalBlocker, QTimeZone, QTimer, QTime
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QLineEdit, QPushButton, QLabel, QTabWidget, QTableWidget, QTableWidgetItem,
@@ -138,6 +138,8 @@ class Window(QMainWindow):
         self.cleanup_display_rows = []
         self.cleanup_selected_ids = set()
         self.plan = []
+        self.schedule_reports = {}
+        self.schedule_operation = False
         self.changes = []
         self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.3')
         self.resize(1200, 850)
@@ -230,12 +232,18 @@ class Window(QMainWindow):
         total, done = value.get('total', 0), value.get('completed', 0)
         self.operation_progress.setRange(0, total if total else 0)
         self.operation_progress.setValue(done)
+        report = value.get('schedule_report')
+        if report:
+            self.schedule_reports[report['chat']] = report
+            self.show_schedule_reports()
         if 'status' in value:
             for row in range(self.chats.rowCount()):
                 if self.chats.item(row, 0).data(Qt.ItemDataRole.UserRole) == value.get('chat'):
-                    item = QTableWidgetItem(value['status'])
-                    item.setToolTip(value['status'])
+                    status = self.schedule_report_status(report) if report else value['status']
+                    item = QTableWidgetItem(status)
+                    item.setToolTip(status)
                     self.chats.setItem(row, 7, item)
+                    break
         self.update_progress_text()
 
     def update_progress_text(self):
@@ -446,6 +454,10 @@ class Window(QMainWindow):
         self.cleanup_folder.addItem('Все папки', 'all')
         self.cleanup_filter_status.setText('Список ещё не загружен.')
         self.preview.clear()
+        self.schedule_reports.clear()
+        self.schedule_summary.clear()
+        self.schedule_summary.hide()
+        self.include_existing.setChecked(False)
         self.change_preview.clear()
         self.api_hash.clear()
         self.phone.clear()
@@ -564,7 +576,7 @@ class Window(QMainWindow):
         self.chats.setHorizontalHeaderLabels(['Выбрать', 'Группа', 'Разрешение', 'Мин. интервал, мин', 'Примечание (необязательно)', 'Шаблон', 'Slow mode, с', 'Статус', 'ID группы', 'Участников'])
         self.chats.horizontalHeader().moveSection(9, 2)
         self.chat_search.textChanged.connect(self.filter_chats)
-        self.chats.itemChanged.connect(self.filter_chats)
+        self.chats.itemChanged.connect(self.chat_item_changed)
         self.chats.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.chats.setColumnWidth(1, 230)
         self.chats.setColumnWidth(2, 110)
@@ -572,6 +584,22 @@ class Window(QMainWindow):
         layout.addWidget(self.chats)
         self.button('Сохранить список', self.save, layout)
         self.button('Часы публикации и чередование для выбранных групп…', self.campaign_settings, layout)
+
+    def chat_item_changed(self, item):
+        if item.column() == 0:
+            self.order_chat_rows()
+        if item.column() in (0, 1):
+            self.filter_chats()
+
+    def order_chat_rows(self):
+        # Move visual rows so the spin boxes, template selectors and edits stay attached.
+        header = self.chats.verticalHeader()
+        rows = sorted(range(self.chats.rowCount()), key=lambda row:
+                      self.chats.item(row, 0).checkState() != Qt.CheckState.Checked)
+        for position, row in enumerate(rows):
+            current = header.visualIndex(row)
+            if current != position:
+                header.moveSection(current, position)
 
     def filter_chats(self, *_):
         query = self.chat_search.text().strip().casefold()
@@ -802,6 +830,9 @@ class Window(QMainWindow):
                                 'Кнопка заполнения подготовит максимум доступных ежедневных слотов, сохранив существующие отложки.'))
         self.fill_status = QLabel()
         layout.addWidget(self.fill_status)
+        self.include_existing = QCheckBox('Дополнять очереди групп, где уже создан план')
+        self.include_existing.setToolTip('По умолчанию такие группы пропускаются. Незавершённые планы можно продолжить отдельной кнопкой.')
+        layout.addWidget(self.include_existing)
         self.test_mode.toggled.connect(self.update_fill_status)
         self.cap.valueChanged.connect(self.update_fill_status)
         self.update_fill_status()
@@ -812,10 +843,31 @@ class Window(QMainWindow):
         self.execute_button = self.button('Подтвердить создание плана…', self.execute, actions)
         self.button('Продолжить сохранённый план…', self.resume, actions)
         layout.addLayout(actions)
+        self.schedule_summary = QPlainTextEdit()
+        self.schedule_summary.setReadOnly(True)
+        self.schedule_summary.setMaximumHeight(125)
+        self.schedule_summary.setAccessibleName('Результаты по группам')
+        self.schedule_summary.hide()
+        layout.addWidget(self.schedule_summary)
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
         layout.addWidget(self.preview)
         self.button('Сбросить локальный план при пустой очереди…', self.clear_progress, layout)
+
+    def schedule_report_status(self, report):
+        status = report['status']
+        if 'stamp' in report:
+            status = (f"Слот {self.format_time(report['stamp'])}. Подтверждено {report['confirmed']} из {report['total']}. "
+                      + status)
+        return status
+
+    def show_schedule_reports(self):
+        reports = sorted(self.schedule_reports.values(), key=lambda r: (not r.get('error'), not r.get('skipped')))
+        lines = [f"{report['title']} (ID {report['chat']}) • {report['phase']}\n"
+                 f"{'Ошибка — ' if report.get('error') else ''}{self.schedule_report_status(report)}"
+                 for report in reports]
+        self.schedule_summary.setPlainText('Результаты по группам\n\n' + '\n\n'.join(lines))
+        self.schedule_summary.setVisible(bool(lines))
 
     def queue_page(self):
         layout = self.page('5. Очередь Telegram')
@@ -1080,6 +1132,16 @@ class Window(QMainWindow):
             QMessageBox.information(self, 'Группы', 'Выберите хотя бы одну группу.')
             return
         self.busy = True
+        self.schedule_operation = method in ('prepare', 'execute', 'resume')
+        if method in ('prepare', 'resume'):
+            self.schedule_reports.clear()
+            self.schedule_summary.clear()
+            self.schedule_summary.hide()
+        if method == 'prepare':
+            self.preview.clear()
+            self.include_existing.setChecked(False)
+        if method == 'execute':
+            self.plan = []
         self.progress_started = time.monotonic()
         self.progress_state = {}
         self.operation_progress.setRange(0, 0)
@@ -1095,7 +1157,7 @@ class Window(QMainWindow):
         for button in self.controls:
             button.setEnabled(enabled)
         for widget in (self.api_id, self.api_hash, self.phone, self.pause, self.chats,
-                       self.template, self.text, self.start, self.mode, self.cap, self.queue,
+                       self.template, self.text, self.start, self.mode, self.cap, self.queue, self.include_existing,
                        self.profile, self.create_pause, self.zone, self.test_mode, self.margin, self.template_format,
                        self.cleanup_table, self.cleanup_search, self.cleanup_kind, self.cleanup_folder, self.cleanup_sort):
             widget.setEnabled(enabled)
@@ -1176,11 +1238,12 @@ class Window(QMainWindow):
                  86400 if self.mode.currentIndex() == 0 else 0, self.cap.value(), self.pause.value())
 
     def prepare(self):
-        self.save()
+        if not self.save():
+            return
         self.plan = []
         self.run('prepare', self.selected_chats(), self.offers(),
                  self.start.dateTime().toSecsSinceEpoch(), 86400 if self.mode.currentIndex() == 0 else 0,
-                 self.cap.value(), self.pause.value())
+                 self.cap.value(), self.pause.value(), self.include_existing.isChecked())
 
     def update_fill_status(self, *_):
         if self.test_mode.isChecked():
@@ -1380,9 +1443,21 @@ class Window(QMainWindow):
             self.qr_dialog = None
         self.operation_progress.setRange(0, max(1, self.progress_state.get('total', 0)))
         self.operation_progress.setValue(self.progress_state.get('completed', 0))
-        self.progress_label.setText(('Остановлено: ' + result['error']) if 'error' in result else 'Операция завершена. Подробности — в журнале и соответствующем списке.')
+        for report in result.get('schedule_reports', []):
+            self.schedule_reports[report['chat']] = report
+        if self.schedule_operation and self.schedule_reports:
+            self.show_schedule_reports()
+            self.tabs.setCurrentWidget(self.schedule_summary.parentWidget())
+        schedule_failed = self.schedule_operation and any(r.get('error') for r in self.schedule_reports.values())
+        summary = result.get('done', '')
+        if schedule_failed:
+            summary += '\nПодробности ошибок по группам — во вкладке «Расписание».'
+        self.progress_label.setText(('Остановлено: ' + result['error']) if 'error' in result else
+                                    'Есть ошибки. Подробности — во вкладке «Расписание».' if schedule_failed else
+                                    'Операция завершена. Подробности — в журнале и соответствующем списке.')
         if 'error' in result or 'done' in result:
-            self.notify_windows('Операция остановлена' if 'error' in result else 'Операция завершена', result.get('error') or result['done'])
+            title = 'Операция остановлена' if 'error' in result else 'Есть ошибки' if schedule_failed else 'Операция завершена'
+            self.notify_windows(title, result.get('error') or summary)
         if 'preflight' in result:
             self.preview.setPlainText('\n\n'.join(result['preflight']) or 'Выберите группы для проверки.')
             self.tabs.setCurrentIndex(3)
@@ -1408,7 +1483,8 @@ class Window(QMainWindow):
             self.loaded = False
             self.status.setText('Сессия недействительна. Введите номер телефона и войдите заново.')
         if 'error' in result:
-            self.receive_progress({**self.progress_state, 'status': result['error']})
+            if not self.schedule_operation:
+                self.receive_progress({**self.progress_state, 'status': result['error']})
             self.log(result['error'])
             QMessageBox.warning(self, 'Операция остановлена', result['error'])
         elif result.get('profile_switched'):
@@ -1473,38 +1549,38 @@ class Window(QMainWindow):
             if failed:
                 self.log(f"Не очищено диалогов: {len(failed)}. Они остались отмечены; подробности в журнале.")
         elif 'dialogs' in result:
-            self.chats.setRowCount(0)
-            for chat in result['dialogs']:
-                row = self.chats.rowCount()
-                self.chats.insertRow(row)
-                saved = self.config['chats'].get(str(chat['id']), {})
-                for col, checked in ((0, saved.get('selected', False)), (2, saved.get('allowed', False))):
-                    item = QTableWidgetItem()
-                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-                    item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
-                    item.setData(Qt.ItemDataRole.UserRole, chat['id'])
-                    self.chats.setItem(row, col, item)
-                title = QTableWidgetItem(chat['title'])
-                title.setToolTip(str(chat['id']))
-                title.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                self.chats.setItem(row, 1, title)
-                manual = QSpinBox()
-                manual.setRange(0, 10080)
-                manual.setValue(saved.get('manual', 15))
-                self.chats.setCellWidget(row, 3, manual)
-                self.chats.setItem(row, 4, QTableWidgetItem(saved.get('rules', '')))
-                assigned = QComboBox()
-                assigned.addItems(self.config['templates'])
-                assigned.setCurrentText(saved.get('template_id', self.template.currentText()))
-                self.chats.setCellWidget(row, 5, assigned)
-                self.chats.setItem(row, 6, QTableWidgetItem('проверка при чтении очереди'))
-                self.chats.setItem(row, 7, QTableWidgetItem('готов к проверке'))
-                self.chats.setItem(row, 8, QTableWidgetItem(str(chat['id'])))
-                count = chat.get('participants_count')
-                count_item = QTableWidgetItem(str(count) if count is not None else 'Недоступно')
-                count_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                count_item.setToolTip('Количество на момент загрузки из Telegram. «Недоступно» означает, что Telegram не сообщил число.')
-                self.chats.setItem(row, 9, count_item)
+            with QSignalBlocker(self.chats):
+                self.chats.setRowCount(len(result['dialogs']))
+                for row, chat in enumerate(result['dialogs']):
+                    saved = self.config['chats'].get(str(chat['id']), {})
+                    for col, checked in ((0, saved.get('selected', False)), (2, saved.get('allowed', False))):
+                        item = QTableWidgetItem()
+                        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                        item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+                        item.setData(Qt.ItemDataRole.UserRole, chat['id'])
+                        self.chats.setItem(row, col, item)
+                    title = QTableWidgetItem(chat['title'])
+                    title.setToolTip(str(chat['id']))
+                    title.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    self.chats.setItem(row, 1, title)
+                    manual = QSpinBox()
+                    manual.setRange(0, 10080)
+                    manual.setValue(saved.get('manual', 15))
+                    self.chats.setCellWidget(row, 3, manual)
+                    self.chats.setItem(row, 4, QTableWidgetItem(saved.get('rules', '')))
+                    assigned = QComboBox()
+                    assigned.addItems(self.config['templates'])
+                    assigned.setCurrentText(saved.get('template_id', self.template.currentText()))
+                    self.chats.setCellWidget(row, 5, assigned)
+                    self.chats.setItem(row, 6, QTableWidgetItem('проверка при чтении очереди'))
+                    self.chats.setItem(row, 7, QTableWidgetItem('готов к проверке'))
+                    self.chats.setItem(row, 8, QTableWidgetItem(str(chat['id'])))
+                    count = chat.get('participants_count')
+                    count_item = QTableWidgetItem(str(count) if count is not None else 'Недоступно')
+                    count_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    count_item.setToolTip('Количество на момент загрузки из Telegram. «Недоступно» означает, что Telegram не сообщил число.')
+                    self.chats.setItem(row, 9, count_item)
+            self.order_chat_rows()
             self.filter_chats()
             self.log(f"Загружено групп: {len(result['dialogs'])}")
             self.log('Список групп загружен. Для проверки отложек отметьте нужные группы и нажмите «Обновить очередь выбранных групп» на вкладке 5.')
@@ -1524,7 +1600,8 @@ class Window(QMainWindow):
                     lines += [f"{self.format_time(t)} • {content.get('template_id', '')}", content['text'],
                               telegram_html.unparse(content['text'], decode(content.get('entities')))]
                 lines += ['-' * 65]
-            self.preview.setPlainText('\n'.join(lines))
+            self.preview.setPlainText('\n'.join(lines) if lines else 'В плане нет новых слотов.')
+            self.tabs.setCurrentWidget(self.preview.parentWidget())
         elif 'changes' in result:
             self.changes = result['changes']
             lines = []
@@ -1550,7 +1627,10 @@ class Window(QMainWindow):
             self.filter_queue()
         if 'done' in result:
             self.log(result['done'])
-            QMessageBox.information(self, 'Готово', result['done'])
+            if schedule_failed:
+                QMessageBox.warning(self, 'Завершено с ошибками', summary)
+            else:
+                QMessageBox.information(self, 'Готово', summary)
 
     def closeEvent(self, event):
         if self.busy:

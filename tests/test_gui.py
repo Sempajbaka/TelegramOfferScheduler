@@ -78,7 +78,12 @@ class GuiTests(unittest.TestCase):
                            {'id': -2, 'title': 'Вакансии СПб', 'participants_count': None},
                            {'id': -3, 'title': 'Пустая группа', 'participants_count': 0}]
                 window.result({'dialogs': dialogs})
+                interval_widget = window.chats.cellWidget(1, 3)
+                interval_widget.setValue(21)
                 window.chats.item(1, 0).setCheckState(Qt.CheckState.Checked)
+                self.assertEqual(window.chats.verticalHeader().logicalIndex(0), 1)
+                self.assertLess(window.chats.rowViewportPosition(1), window.chats.rowViewportPosition(0))
+                self.assertIs(window.chats.cellWidget(1, 3), interval_widget)
                 window.chat_search.setText('  МОСКВА  ')
                 self.assertFalse(window.chats.isRowHidden(0))
                 self.assertTrue(window.chats.isRowHidden(1))
@@ -86,12 +91,16 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(window.chats.item(1, 9).text(), 'Недоступно')
                 self.assertEqual(window.chats.item(2, 9).text(), '0')
                 self.assertEqual(window.selected_chats()[0]['id'], -2)
+                self.assertEqual(window.selected_chats()[0]['manual'], 21)
                 self.assertIn('скрыто поиском: 1', window.chat_filter_status.text())
                 window.save()
                 window.result({'dialogs': dialogs})
                 self.assertTrue(window.chats.isRowHidden(1))
                 window.chat_search.clear()
                 self.assertFalse(any(window.chats.isRowHidden(i) for i in range(3)))
+                self.assertEqual(window.chats.verticalHeader().logicalIndex(0), 1)
+                window.chats.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+                self.assertEqual(window.chats.verticalHeader().logicalIndex(0), 0)
             finally:
                 window.close()
                 self.app.processEvents()
@@ -118,8 +127,32 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(window.run.call_args.args[0], 'prepare')
                 self.assertEqual(window.run.call_args.args[4], 86400)
                 self.assertEqual(window.run.call_args.args[5], 100)
+                self.assertFalse(window.run.call_args.args[7])
             finally:
                 window.loaded = False
+                window.close()
+                self.app.processEvents()
+
+    def test_schedule_failures_stay_visible_above_successes(self):
+        with TemporaryDirectory() as folder:
+            window = Window(Path(folder))
+            try:
+                self.wait_for(lambda: window.worker.initialized.is_set())
+                window.result({'dialogs': [{'id': -1, 'title': 'Первая'}, {'id': -2, 'title': 'Вторая'}]})
+                stamp = int(time.time()) + 600
+                success = {'chat': -1, 'title': 'Первая', 'phase': 'Создание', 'status': 'Подтверждено 3 из 3'}
+                failure = {'chat': -2, 'title': 'Вторая', 'phase': 'Создание', 'status': 'Telegram отклонил запрос.',
+                           'error': True, 'stamp': stamp, 'confirmed': 1, 'total': 3}
+                for report in (success, failure):
+                    window.receive_progress({'chat': report['chat'], 'status': report['status'], 'schedule_report': report})
+                window.schedule_operation = True
+                window.result({'schedule_reports': [success, failure]})
+                summary = window.schedule_summary.toPlainText()
+                self.assertEqual(window.tabs.tabText(window.tabs.currentIndex()), '4. Расписание')
+                self.assertLess(summary.index('Вторая (ID -2)'), summary.index('Первая (ID -1)'))
+                self.assertIn('Подтверждено 1 из 3. Telegram отклонил запрос.', summary)
+                self.assertIn(window.format_time(stamp), window.chats.item(1, 7).toolTip())
+            finally:
                 window.close()
                 self.app.processEvents()
 

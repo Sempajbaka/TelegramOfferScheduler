@@ -78,8 +78,11 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.client.sent, [])
         await self.engine.execute()
         self.assertEqual(len(self.engine.client.messages), 2)
-        with self.assertRaisesRegex(ValueError, 'уже есть локальный'):
-            await self.engine.prepare([self.config], 'Changed', start, 86400, 2, 1)
+        result = await self.engine.prepare([self.config], 'Changed', start, 86400, 2, 1)
+        self.assertEqual(result['plan'], [])
+        self.assertTrue(result['schedule_reports'][0]['skipped'])
+        with self.assertRaisesRegex(ValueError, 'есть локальный'):
+            await self.engine.prepare([self.config], 'Changed', start, 86400, 2, 1, include_existing=True)
 
     async def test_preview_stale_queue_blocks_execution(self):
         self.engine.sleep = AsyncMock()
