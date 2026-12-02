@@ -142,7 +142,7 @@ class Window(QMainWindow):
         self.schedule_reports = {}
         self.schedule_operation = False
         self.changes = []
-        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.4.2')
+        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.4.3')
         self.resize(1200, 850)
         root = QWidget()
         self.setCentralWidget(root)
@@ -881,21 +881,29 @@ class Window(QMainWindow):
         full_view = QPlainTextEdit()
         full_view.setReadOnly(True)
         full_view.setAccessibleName(title)
-        full_view.setDocument(view.document())
         dialog_layout.addWidget(full_view, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(dialog.reject)
         dialog_layout.addWidget(buttons)
 
         def show_expanded():
+            full_view.setPlainText(view.toPlainText())
             dialog.showMaximized()
             dialog.raise_()
             dialog.activateWindow()
             full_view.verticalScrollBar().setValue(view.verticalScrollBar().value())
             full_view.setFocus()
 
+        def update_expanded():
+            expand.setEnabled(not view.document().isEmpty())
+            if dialog.isVisible():
+                scrollbar = full_view.verticalScrollBar()
+                position = scrollbar.value()
+                full_view.setPlainText(view.toPlainText())
+                scrollbar.setValue(position)
+
         expand.setEnabled(False)
-        view.textChanged.connect(lambda: expand.setEnabled(not view.document().isEmpty()))
+        view.textChanged.connect(update_expanded)
         expand.clicked.connect(show_expanded)
         return panel, view
 
