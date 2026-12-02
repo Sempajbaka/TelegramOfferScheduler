@@ -12,12 +12,12 @@ from pathlib import Path
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QThread, Signal, QDateTime, QLockFile, QSignalBlocker, QTimeZone, QTimer, QTime
-from PySide6.QtGui import QFont, QFontDatabase, QImage, QPixmap
+from PySide6.QtGui import QFont, QFontDatabase, QImage, QPixmap, QCursor
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QLineEdit, QPushButton, QLabel, QTabWidget, QTableWidget, QTableWidgetItem,
     QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox, QDateTimeEdit, QCheckBox,
     QMessageBox, QInputDialog, QAbstractItemView, QHeaderView, QTextBrowser, QProgressBar, QDialog, QDialogButtonBox,
-    QTimeEdit, QSystemTrayIcon, QStyle, QFileDialog, QSplitter)
+    QTimeEdit, QSystemTrayIcon, QStyle, QFileDialog, QSplitter, QMenu)
 
 from storage import data_dir, save_json
 from planner import MIN_COOLDOWN_MINUTES
@@ -33,7 +33,7 @@ from dialog_tools import KIND_NAMES, dialog_matches, sort_dialogs
 from telethon.extensions import html as telegram_html
 
 
-PRE_AUTH_METHODS = frozenset({'connect', 'connect_qr', 'wait_qr_login', 'login', 'switch_profile'})
+PRE_AUTH_METHODS = frozenset({'connect', 'connect_qr', 'wait_qr_login', 'login'})
 
 
 class Worker(QThread):
@@ -68,21 +68,13 @@ class Worker(QThread):
         self.cancel.clear()
         async def job():
             try:
-                if method == 'switch_profile':
-                    replacement = Engine(Path(args[0]), self.log.emit, self.cancel, self.registry_root)
-                    if self.engine:
-                        await self.engine.close()
-                    self.directory = Path(args[0])
-                    self.engine = replacement
-                    result = {'profile_switched': True}
-                else:
-                    if self.engine is None:
-                        raise ValueError('Данные профиля не открыты. Переключитесь на другой аккаунт.')
-                    self.engine.configure(**self.options)
-                    self.engine.progress = self.progress.emit
-                    self.engine.completed, self.engine.total = 0, 0
-                    self.engine.progress_unit = 'подтверждено'
-                    result = await getattr(self.engine, method)(*args)
+                if self.engine is None:
+                    raise ValueError('Данные профиля не открыты. Откройте другой аккаунт.')
+                self.engine.configure(**self.options)
+                self.engine.progress = self.progress.emit
+                self.engine.completed, self.engine.total = 0, 0
+                self.engine.progress_unit = 'подтверждено'
+                result = await getattr(self.engine, method)(*args)
                 self.result.emit(result or {})
             except asyncio.CancelledError:
                 self.result.emit({'error': 'Операция отменена. Начатый запрос мог выполниться на сервере; проверьте очередь перед продолжением.'})
@@ -113,10 +105,13 @@ class PersistentSelectionTable(QTableWidget):
 
 
 class Window(QMainWindow):
-    def __init__(self, directory):
+    def __init__(self, directory, profile_id=None, account_windows=None):
         super().__init__()
         self.root_directory = directory
         self.profiles = Profiles(directory)
+        self.profile_id = profile_id or self.profiles.data['active']
+        self.account_windows = {} if account_windows is None else account_windows
+        self.operation = None
         self.application_settings = ApplicationSettings(directory)
         self.settings_error = None
         try:
@@ -125,7 +120,7 @@ class Window(QMainWindow):
         except (OSError, ValueError):
             self.api_config = {}
             self.settings_error = 'Не удалось открыть общие API-реквизиты. Проверьте доступ к профилю Windows; исходные файлы сохранены.'
-        self.directory = self.profiles.path(self.profiles.data['active'])
+        self.directory = self.profiles.path(self.profile_id)
         self.config_path = self.directory / 'settings.json'
         backup_before_upgrade(self.directory)
         self.config = load_settings(self.config_path)
@@ -142,14 +137,20 @@ class Window(QMainWindow):
         self.schedule_reports = {}
         self.schedule_operation = False
         self.changes = []
-        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.4.4')
+        self.account_name = next(p['name'] for p in self.profiles.active_profiles() if p['id'] == self.profile_id)
+        self.setWindowTitle(f'{self.account_name} • Telegram Offer Scheduler 4.5.0')
         self.resize(1200, 850)
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
         self.status = QLabel('Локальное приложение • без OpenAI API • отправка только после подтверждения')
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        account_bar = QHBoxLayout()
+        account_bar.addWidget(self.status, 1)
+        accounts = QPushButton('Открыть другой аккаунт…')
+        accounts.clicked.connect(self.choose_account_window)
+        account_bar.addWidget(accounts)
+        layout.addLayout(account_bar)
         self.operation_progress = QProgressBar()
         self.operation_progress.setRange(0, 1)
         self.operation_progress.setValue(0)
@@ -164,21 +165,25 @@ class Window(QMainWindow):
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs, 1)
         self.controls = []
+        self.local_controls = set()
         self.auth_page()
         self.chats_page()
+        self.selected_groups_page()
+        self.tabs.currentChanged.connect(self.refresh_selected_groups_tab)
         self.template_page()
         self.schedule_page()
         self.queue_page()
         self.journal = QPlainTextEdit()
         self.journal.setReadOnly(True)
         self.journal.setMaximumBlockCount(3000)
-        self.tabs.addTab(self.journal, '6. Журнал')
-        diagnostic_layout = self.page('7. Диагностика')
+        self.tabs.addTab(self.journal, '7. Журнал')
+        diagnostic_layout = self.page('8. Диагностика')
         self.button('Синхронизировать и проверить выбранные группы', lambda: self.run('queues', self.selected_chats()), diagnostic_layout)
         self.diagnostics = QPlainTextEdit()
         self.diagnostics.setReadOnly(True)
         diagnostic_layout.addWidget(self.diagnostics)
-        settings_layout = self.page('8. Общие настройки')
+        settings_layout = self.page('9. Общие настройки')
+        self.settings_tab = settings_layout.parentWidget()
         global_form = QFormLayout()
         global_form.addRow('API ID — для всех аккаунтов', self.api_id)
         global_form.addRow('API Hash — для всех аккаунтов', self.api_hash)
@@ -198,7 +203,7 @@ class Window(QMainWindow):
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
         self.last_wait_notice = 0
-        overview_layout = self.page('9. Все аккаунты')
+        overview_layout = self.page('10. Все аккаунты')
         overview_layout.addWidget(QLabel('Локальный обзор по последней синхронизации. Это не текущая проверка Telegram. Для обновления подключите нужный аккаунт и перечитайте его очередь.'))
         self.button('Обновить обзор', self.refresh_overview, overview_layout)
         self.overview_table = QTableWidget(0, 7)
@@ -223,6 +228,7 @@ class Window(QMainWindow):
         self.worker.result.connect(self.result)
         self.worker.ready.connect(lambda: self.log(f"Telethon {capability()['version']}; repeat API: {capability()['repeat']}"))
         self.worker.ready.connect(self.auto_restore)
+        self.account_windows[self.profile_id] = self
         self.worker.start()
 
     def receive_progress(self, value):
@@ -259,7 +265,7 @@ class Window(QMainWindow):
 
     def notify_windows(self, title, text):
         if self.notifications.isChecked() and self.tray.isVisible():
-            self.tray.showMessage(title, text[:250], QSystemTrayIcon.MessageIcon.Information, 8000)
+            self.tray.showMessage(f'{self.account_name} • {title}', text[:250], QSystemTrayIcon.MessageIcon.Information, 8000)
 
     def refresh_overview(self):
         rows = overview(self.root_directory)
@@ -315,6 +321,8 @@ class Window(QMainWindow):
             self.config['chats'][str(chat['id'])].update(window_start=start.time().hour()*60+start.time().minute(),
                 window_end=end.time().hour()*60+end.time().minute(), rotation=names)
         self.save()
+        self.invalidate_group_preview({str(chat['id']) for chat in chats})
+        self.refresh_selected_groups_tab()
         self.log('Часы публикации и чередование сохранены для выбранных групп. Существующая очередь не изменялась.')
 
     def backup_settings(self):
@@ -373,73 +381,123 @@ class Window(QMainWindow):
         return QDateTime.fromSecsSinceEpoch(stamp, self.timezone()).toString('dd.MM.yyyy HH:mm:ss t')
 
     def refresh_profiles(self, ident=None):
+        self.profiles = Profiles(self.root_directory)
+        current = ident or self.profile.currentData() or self.profile_id
         self.profile.clear()
-        for p in self.profiles.active_profiles():
-            self.profile.addItem(p['name'], p['id'])
-        self.profile.setCurrentIndex(self.profile.findData(ident or self.profiles.data['active']))
+        for profile in self.profiles.active_profiles():
+            self.profile.addItem(profile['name'], profile['id'])
+        self.profile.setCurrentIndex(max(0, self.profile.findData(current)))
+
+    def refresh_account_windows(self):
+        for window in self.account_windows.values():
+            window.refresh_profiles()
+
+    def choose_account_window(self):
+        self.refresh_profiles()
+        menu = QMenu(self)
+        for profile in self.profiles.active_profiles():
+            ident = profile['id']
+            if ident == self.profile_id:
+                continue
+            window = self.account_windows.get(ident)
+            label = profile['name']
+            if window and window.busy:
+                state = window.progress_state
+                label += (f" • {state.get('completed', 0)}/{state['total']}"
+                          if state.get('total') else ' • выполняется')
+            action = menu.addAction(label)
+            action.triggered.connect(lambda _, ident=ident: self.open_account_window(ident))
+        if menu.actions():
+            menu.addSeparator()
+        menu.addAction('Добавить аккаунт…', self.add_profile)
+        menu.exec(QCursor.pos())
+
+    def open_account_window(self, ident):
+        if not ident:
+            return
+        with Profiles.lock:
+            self.profiles = Profiles(self.root_directory)
+            if not any(p['id'] == ident for p in self.profiles.active_profiles()):
+                return
+            self.profiles.select(ident)
+        window = self.account_windows.get(ident)
+        if window is None:
+            window = Window(self.root_directory, ident, self.account_windows)
+            window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        if window.isMinimized():
+            window.showNormal()
+        else:
+            window.show()
+        window.raise_()
+        window.activateWindow()
 
     def add_profile(self):
         name, ok = QInputDialog.getText(self, 'Новый аккаунт', 'Название для списка аккаунтов:')
         if ok and name.strip():
-            ident = self.profiles.add(name)
-            self.refresh_profiles(ident)
-            self.switch_profile()
+            with Profiles.lock:
+                self.profiles = Profiles(self.root_directory)
+                ident = self.profiles.add(name)
+            self.refresh_account_windows()
+            self.open_account_window(ident)
 
     def switch_profile(self):
-        ident = self.profile.currentData()
-        if ident == self.profiles.data['active']:
-            return
-        self.save()
-        self.pending_profile = ident
-        self.run('switch_profile', str(self.profiles.path(ident)))
+        self.open_account_window(self.profile.currentData())
 
     def remove_profile(self):
         ident = self.profile.currentData()
-        if len(self.profiles.active_profiles()) <= 1:
-            QMessageBox.information(self, 'Аккаунты', 'Сначала добавьте другой аккаунт.')
+        if not ident:
             return
-        if not self.confirm('Убрать выбранный аккаунт из программы? Его данные сохранятся для восстановления.\n'
-                            'Серверные повторы продолжат работать. Чтобы остановить их, сначала удалите нужные отложки.'):
+        if ident in self.account_windows:
+            QMessageBox.information(self, 'Аккаунты', 'Закройте окно профиля и удалите его из списка из другого окна.')
             return
-        self.save()
-        previous = self.profiles.data['active']
-        self.profiles.remove(ident)
-        replacement = self.profiles.data['active']
-        # Keep the old active pointer until the worker has safely switched.
-        self.profiles.data['active'] = previous
-        self.refresh_profiles(replacement)
-        self.switch_profile()
+        if not self.confirm('Убрать выбранный аккаунт из программы? Данные сохранятся для восстановления.'):
+            return
+        try:
+            with Profiles.lock:
+                self.profiles = Profiles(self.root_directory)
+                self.profiles.remove(ident)
+        except ValueError as exc:
+            QMessageBox.warning(self, 'Аккаунты', str(exc))
+            return
+        self.refresh_account_windows()
 
     def restore_profile(self):
+        self.refresh_profiles()
         removed = [p for p in self.profiles.data['profiles'] if p.get('removed')]
         if not removed:
-            QMessageBox.information(self, 'Аккаунты', 'Удалённых профилей нет.')
+            QMessageBox.information(self, 'Восстановление', 'Удалённых профилей нет.')
             return
         labels = [f"{p['name']} ({p['id'][:8]})" for p in removed]
         value, ok = QInputDialog.getItem(self, 'Восстановление', 'Выберите профиль:', labels, 0, False)
         if ok:
             ident = removed[labels.index(value)]['id']
-            self.profiles.restore(ident)
-            self.refresh_profiles(ident)
-            self.switch_profile()
+            with Profiles.lock:
+                self.profiles = Profiles(self.root_directory)
+                self.profiles.restore(ident)
+            self.refresh_account_windows()
+            self.open_account_window(ident)
 
     def purge_profile(self):
-        removed = [p for p in self.profiles.data['profiles'] if p.get('removed') and p['id'] != self.profiles.data['active']]
+        self.refresh_profiles()
+        removed = [p for p in self.profiles.data['profiles'] if p.get('removed') and p['id'] not in self.account_windows]
         if not removed:
-            QMessageBox.information(self, 'Удаление данных', 'Сначала переключитесь на другой аккаунт и удалите нужный профиль из списка.')
+            QMessageBox.information(self, 'Удаление данных', 'Сначала удалите нужный профиль из списка.')
             return
         labels = [f"{p['name']} ({p['id'][:8]})" for p in removed]
         selected, ok = QInputDialog.getItem(self, 'Удаление данных', 'Выберите ранее удалённый профиль:', labels, 0, False)
-        if ok and self.confirm('Необратимо стереть локальную сессию, настройки, шаблоны, базу и её резервные копии выбранного профиля?\nСерверные повторы останутся в Telegram. Общие API-реквизиты сохранятся.'):
+        if ok and self.confirm('Необратимо стереть локальные данные, настройки и резервные копии выбранного профиля?\nСерверные повторы останутся в Telegram.'):
             try:
-                self.profiles.purge(removed[labels.index(selected)]['id'])
+                with Profiles.lock:
+                    self.profiles = Profiles(self.root_directory)
+                    self.profiles.purge(removed[labels.index(selected)]['id'])
+                self.refresh_account_windows()
                 self.log('Локальные данные выбранного профиля удалены.')
             except (ValueError, OSError) as exc:
                 QMessageBox.warning(self, 'Удаление данных', str(exc))
 
     def load_profile_view(self):
-        backup_before_upgrade(self.profiles.path(self.profiles.data['active']))
-        self.directory = self.profiles.path(self.profiles.data['active'])
+        backup_before_upgrade(self.profiles.path(self.profile_id))
+        self.directory = self.profiles.path(self.profile_id)
         self.config_path = self.directory / 'settings.json'
         self.config = load_settings(self.config_path)
         remember_versions(self.config)
@@ -491,11 +549,13 @@ class Window(QMainWindow):
         if '--smoke-test' not in sys.argv and self.api_config and (Vault(self.directory).exists('session') or (self.directory / 'account.session').exists()):
             self.run('connect', '', '', '', self.pause.value(), True)
 
-    def button(self, text, fn, layout):
+    def button(self, text, fn, layout, local=False):
         btn = QPushButton(text)
         btn.clicked.connect(fn)
         layout.addWidget(btn)
         self.controls.append(btn)
+        if local:
+            self.local_controls.add(btn)
         return btn
 
     def auth_page(self):
@@ -504,17 +564,17 @@ class Window(QMainWindow):
         self.profile = QComboBox()
         for p in self.profiles.active_profiles():
             self.profile.addItem(p['name'], p['id'])
-        self.profile.setCurrentIndex(self.profile.findData(self.profiles.data['active']))
+        self.profile.setCurrentIndex(self.profile.findData(self.profile_id))
         profile_row.addWidget(self.profile, 1)
-        self.button('Переключить', self.switch_profile, profile_row)
-        self.button('Добавить аккаунт', self.add_profile, profile_row)
+        self.button('Открыть аккаунт', self.switch_profile, profile_row, local=True)
+        self.button('Добавить аккаунт', self.add_profile, profile_row, local=True)
         self.button('Удалить из списка…', self.remove_profile, profile_row)
         self.button('Вернуть удалённый…', self.restore_profile, profile_row)
         self.button('Стереть данные…', self.purge_profile, profile_row)
         layout.addLayout(profile_row)
-        label = QLabel('API ID и API Hash вводятся один раз на вкладке 8 «Общие настройки».\n'
+        label = QLabel('API ID и API Hash вводятся один раз на вкладке «Общие настройки».\n'
                        'Рекомендуется вход по QR-коду: он не требует SMS или кода в служебном чате. Сессия и API hash сохраняются через Windows DPAPI или macOS Keychain.\n'
-                       'У каждого профиля свои чаты, шаблоны и планы. При переключении отправки не запускаются.')
+                       'У каждого профиля свои чаты, шаблоны и планы. Каждый открытый аккаунт работает в своём окне.')
         label.setWordWrap(True)
         layout.addWidget(label)
         form = QFormLayout()
@@ -563,6 +623,7 @@ class Window(QMainWindow):
 
     def chats_page(self):
         layout = self.page('2. Группы и разрешения')
+        self.chats_tab = layout.parentWidget()
         layout.addWidget(QLabel('Выберите группы галочками. Разрешение администратора подтверждаете вы; правила Telegram API не сообщает.\n'
                                 f'«Авто по Telegram» учитывает slow mode группы с базовым минимумом {MIN_COOLDOWN_MINUTES} мин. '
                                 'К интервалу добавляется запас из настроек.'))
@@ -585,10 +646,145 @@ class Window(QMainWindow):
         self.chats.setColumnWidth(3, 150)
         layout.addWidget(self.chats)
         actions = QHBoxLayout()
-        self.button('Изменить отмеченные группы…', self.edit_selected_groups, actions)
-        self.button('Часы публикации и чередование…', self.campaign_settings, actions)
-        self.button('Сохранить список', self.save, actions)
+        self.button('Открыть выбранные группы', lambda: self.tabs.setCurrentWidget(self.selected_groups_tab), actions, local=True)
+        self.button('Сохранить список', self.save, actions, local=True)
         layout.addLayout(actions)
+
+    def selected_groups_page(self):
+        layout = self.page('3. Выбранные группы')
+        self.selected_groups_tab = layout.parentWidget()
+        self.selected_groups_count = QLabel()
+        layout.addWidget(self.selected_groups_count)
+        fields = QHBoxLayout()
+        self.all_groups_template = QComboBox()
+        self.all_groups_template.setAccessibleName('Шаблон для всех выбранных групп')
+        self.all_groups_template.setToolTip('Назначение одного шаблона заменяет чередование.')
+        self.all_groups_template.activated.connect(self.set_template_for_selected_groups)
+        fields.addWidget(self.all_groups_template, 1)
+        self.all_groups_interval = QComboBox()
+        self.all_groups_interval.setAccessibleName('Интервал для всех выбранных групп')
+        self.all_groups_interval.addItem('Интервал для всех…', None)
+        self.all_groups_interval.addItem('Авто по Telegram', 0)
+        for minutes in (1, 5, 10, 15, 30, 60, 120):
+            self.all_groups_interval.addItem(f'{minutes} мин', minutes)
+        self.all_groups_interval.addItem('Другой интервал…', None)
+        self.all_groups_interval.activated.connect(self.set_interval_for_selected_groups)
+        fields.addWidget(self.all_groups_interval, 1)
+        self.button('Проверить slow mode', self.check_selected_slowmode, fields)
+        layout.addLayout(fields)
+        self.selected_groups_table = QTableWidget(0, 7)
+        table = self.selected_groups_table
+        table.setHorizontalHeaderLabels(['Группа', 'Шаблон', 'Мин. интервал', 'Slow mode', 'С (МСК)', 'До (МСК)', 'Разрешение'])
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, width in [(1, 200), (2, 175), (3, 100), (4, 105), (5, 105), (6, 110)]:
+            table.setColumnWidth(col, width)
+        layout.addWidget(table, 1)
+        actions = QHBoxLayout()
+        self.button('Разрешения для всех…', self.confirm_selected_permissions, actions, local=True)
+        self.button('Часы и чередование для всех…', self.campaign_settings, actions, local=True)
+        self.button('Сохранить настройки групп', self.save, actions, local=True)
+        layout.addLayout(actions)
+
+    def refresh_selected_groups_tab(self, *_):
+        if self.tabs.currentWidget() == self.selected_groups_tab:
+            self.refresh_selected_groups()
+
+    def refresh_selected_groups(self, rows=None):
+        rows = self.selected_chat_rows() if rows is None else rows
+        table = self.selected_groups_table
+        table.setRowCount(0)
+        table.setRowCount(len(rows))
+        self.selected_groups_count.setText(
+            f'Выбрано групп: {len(rows)}. Время «С» и «До» задаёт часы публикации. Одинаковое время означает круглосуточно.'
+            if rows else 'Отметьте группы на вкладке «Группы и разрешения».')
+        self.all_groups_template.clear()
+        self.all_groups_template.addItem('Шаблон для всех…', None)
+        for name in self.config['templates']:
+            self.all_groups_template.addItem(name, name)
+        self.all_groups_template.setEnabled(bool(rows) and self.can_edit_locally())
+        self.all_groups_interval.setEnabled(bool(rows) and self.can_edit_locally())
+        for index, row in enumerate(rows):
+            chat = self.chat_row_settings(row)
+            for column, label in [(0, self.chats.item(row, 1).text()), (3, self.chats.item(row, 6).text())]:
+                item = QTableWidgetItem(label)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                table.setItem(index, column, item)
+            template = QComboBox()
+            template.addItems(self.config['templates'])
+            template.setCurrentText(chat['template_id'])
+            rotation = chat.get('rotation')
+            if rotation:
+                template.setToolTip('Чередование: ' + ', '.join(rotation) + '. Выбор одного шаблона заменит чередование.')
+            template.activated.connect(lambda _, r=row, field=template: self.set_group_template(r, field.currentText()))
+            table.setCellWidget(index, 1, template)
+            interval = self.group_interval_input(chat['manual'])
+            interval.valueChanged.connect(lambda value, r=row: self.set_group_interval(r, value))
+            table.setCellWidget(index, 2, interval)
+            for column, key in [(4, 'window_start'), (5, 'window_end')]:
+                minutes = chat.get(key, 0)
+                field = QTimeEdit(QTime(minutes // 60, minutes % 60))
+                field.setDisplayFormat('HH:mm')
+                field.timeChanged.connect(lambda value, r=row, k=key: self.set_group_window(r, k, value))
+                table.setCellWidget(index, column, field)
+            allowed = QCheckBox()
+            allowed.setAccessibleName('Разрешение администратора')
+            allowed.setChecked(chat['allowed'])
+            allowed.toggled.connect(lambda checked, r=row: self.set_group_permission(r, checked))
+            table.setCellWidget(index, 6, allowed)
+
+    def set_group_template(self, row, name):
+        self.chats.cellWidget(row, 5).setCurrentText(name)
+        self.config['chats'].setdefault(self.chat_key(row), {})['rotation'] = []
+        self.invalidate_group_preview({self.chat_key(row)})
+
+    def set_group_interval(self, row, value):
+        self.chats.cellWidget(row, 3).setValue(value)
+        self.invalidate_group_preview({self.chat_key(row)})
+
+    def set_group_window(self, row, key, value):
+        self.config['chats'].setdefault(self.chat_key(row), {})[key] = value.hour() * 60 + value.minute()
+        self.invalidate_group_preview({self.chat_key(row)})
+
+    def set_group_permission(self, row, allowed):
+        state = Qt.CheckState.Checked if allowed else Qt.CheckState.Unchecked
+        self.chats.item(row, 2).setCheckState(state)
+        self.invalidate_group_preview({self.chat_key(row)})
+
+    def set_template_for_selected_groups(self, index):
+        name = self.all_groups_template.itemData(index)
+        if name is not None:
+            self.apply_selected_group_settings(self.selected_chat_rows(), {'template_id': name, 'rotation': []})
+        self.all_groups_template.setCurrentIndex(0)
+
+    def set_interval_for_selected_groups(self, index):
+        if index == 0:
+            return
+        minutes = self.all_groups_interval.itemData(index)
+        self.all_groups_interval.setCurrentIndex(0)
+        if minutes is None:
+            minutes, ok = QInputDialog.getInt(self, 'Интервал для всех', 'Минуты:', 15, 1, 10080)
+            if not ok:
+                return
+        self.apply_selected_group_settings(self.selected_chat_rows(), {'manual': minutes})
+        if minutes == 0 and self.loaded and not self.busy:
+            self.check_selected_slowmode()
+
+    def check_selected_slowmode(self):
+        self.run('read_slow_modes', self.selected_chats())
+
+    def confirm_selected_permissions(self):
+        rows = self.selected_chat_rows()
+        if not rows:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle('Разрешения администраторов')
+        box.setText(f'Выбрано групп: {len(rows)}. Подтвердите разрешения администраторов для этих групп.')
+        approve = box.addButton('Подтвердить для всех', QMessageBox.ButtonRole.AcceptRole)
+        revoke = box.addButton('Снять все отметки', QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() in (approve, revoke):
+            self.apply_selected_group_settings(rows, {'allowed': box.clickedButton() == approve})
 
     def group_interval_input(self, minutes=0):
         control = QSpinBox()
@@ -597,75 +793,6 @@ class Window(QMainWindow):
         control.setValue(minutes)
         control.setToolTip('Ручное значение задаёт минимум. Slow mode Telegram и запас тоже учитываются.')
         return control
-
-    def edit_selected_groups(self):
-        rows = self.selected_chat_rows()
-        if not rows:
-            QMessageBox.information(self, 'Группы', 'Отметьте нужные группы в колонке «Выбрать».')
-            return
-
-        dialog = QDialog(self)
-        dialog.setWindowTitle('Изменить отмеченные группы')
-        layout = QVBoxLayout(dialog)
-        hidden = sum(self.chats.isRowHidden(row) for row in rows)
-        scope = f'Отмечено групп: {len(rows)}.'
-        if hidden:
-            scope += f' В том числе скрытых поиском: {hidden}.'
-        layout.addWidget(QLabel(scope))
-        form = QFormLayout()
-        template = QComboBox()
-        template.addItem('Без изменений', None)
-        for name in self.config['templates']:
-            template.addItem(name, name)
-        form.addRow('Назначить один шаблон', template)
-        template.setToolTip('Выбор шаблона заменяет чередование в отмеченных группах.')
-
-        change_interval = QCheckBox('Изменить минимальный интервал')
-        interval = self.group_interval_input()
-        interval.setEnabled(False)
-        change_interval.toggled.connect(interval.setEnabled)
-        form.addRow(change_interval, interval)
-
-        permission = QComboBox()
-        permission.addItem('Без изменений', None)
-        permission.addItem('Подтверждаю разрешение администраторов', True)
-        permission.addItem('Снять подтверждение', False)
-        form.addRow('Разрешение', permission)
-        layout.addLayout(form)
-
-        if any(self.config['chats'].get(self.chat_key(row), {}).get('rotation') for row in rows):
-            note = QLabel('Выбор одного шаблона отключит чередование в отмеченных группах.')
-            note.setWordWrap(True)
-            note.hide()
-            template.currentIndexChanged.connect(lambda index: note.setVisible(index > 0))
-            layout.addWidget(note)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        apply_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        apply_button.setText('Применить')
-        apply_button.setEnabled(False)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-
-        def update_apply():
-            apply_button.setEnabled(template.currentIndex() > 0 or change_interval.isChecked()
-                                    or permission.currentIndex() > 0)
-
-        template.currentIndexChanged.connect(update_apply)
-        change_interval.toggled.connect(update_apply)
-        permission.currentIndexChanged.connect(update_apply)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        changes = {}
-        if template.currentIndex() > 0:
-            changes.update(template_id=template.currentData(), rotation=[])
-        if change_interval.isChecked():
-            changes['manual'] = interval.value()
-        if permission.currentIndex() > 0:
-            changes['allowed'] = permission.currentData()
-        self.apply_selected_group_settings(rows, changes)
 
     def apply_selected_group_settings(self, rows, changes):
         settings = dict(self.config['chats'])
@@ -689,13 +816,16 @@ class Window(QMainWindow):
                     state = Qt.CheckState.Checked if changes['allowed'] else Qt.CheckState.Unchecked
                     self.chats.item(row, 2).setCheckState(state)
 
+        self.invalidate_group_preview(changed_ids)
+        self.refresh_selected_groups_tab()
         message = f'Настройки сохранены. Обновлено групп: {len(rows)}.'
+        self.status.setText(message)
+        self.log(message)
+
+    def invalidate_group_preview(self, changed_ids):
         if any(str(plan['chat']) in changed_ids for plan in self.plan):
             self.plan = []
             self.preview.setPlainText('Настройки групп изменились. Подготовьте план заново.')
-            message += ' Подготовьте план заново.'
-        self.status.setText(message)
-        self.log(message)
 
     def chat_item_changed(self, item):
         if item.column() == 0:
@@ -728,7 +858,7 @@ class Window(QMainWindow):
         self.chat_filter_status.setText(f'Показано: {visible} из {self.chats.rowCount()}. Выбрано: {selected}, из них скрыто поиском: {hidden_selected}. Поиск не снимает выбор групп.')
 
     def account_cleanup_page(self):
-        layout = self.page('10. Очистка чатов')
+        layout = self.page('11. Очистка чатов')
         layout.addWidget(QLabel(
             'Здесь можно покинуть группы и каналы или удалить личные диалоги из текущего Telegram-аккаунта.\n'
             'Зажмите мышь или используйте Ctrl/Shift для быстрого выделения строк, затем «Отметить выделенные». '
@@ -878,14 +1008,15 @@ class Window(QMainWindow):
             self.run('cleanup_dialogs', rows)
 
     def template_page(self):
-        layout = self.page('3. Шаблоны')
+        layout = self.page('4. Шаблоны')
+        self.template_tab = layout.parentWidget()
         row = QHBoxLayout()
         self.template = QComboBox()
         self.template.addItems(self.config['templates'])
         row.addWidget(self.template, 1)
-        self.button('Новый шаблон', self.new_template, row)
-        self.button('Сохранить шаблон', self.save_template, row)
-        self.button('Удалить шаблон', self.delete_template, row)
+        self.button('Новый шаблон', self.new_template, row, local=True)
+        self.button('Сохранить шаблон', self.save_template, row, local=True)
+        self.button('Удалить шаблон', self.delete_template, row, local=True)
         layout.addLayout(row)
         imports = QHBoxLayout()
         self.button('Импортировать из Telegram', lambda: self.run('saved_messages'), imports)
@@ -901,7 +1032,7 @@ class Window(QMainWindow):
         self.template_format.addItem('Оригинал из Telegram (защищён от правок)', 'telegram')
         self.template_format.setCurrentIndex(max(0, self.template_format.findData(self.config.get('template_formats', {}).get(self.template.currentText(), 'plain'))))
         format_row.addWidget(self.template_format)
-        self.button('Предпросмотр текста', self.preview_template, format_row)
+        self.button('Предпросмотр текста', self.preview_template, format_row, local=True)
         self.button('История версий / восстановить', self.template_history, format_row)
         layout.addLayout(format_row)
         self.text.setPlainText(self.config['templates'].get(self.template.currentText(), ''))
@@ -912,7 +1043,7 @@ class Window(QMainWindow):
         self.template_info.setWordWrap(True)
         layout.addWidget(self.template_info)
         self.select_template(self.template.currentText())
-        layout.addWidget(QLabel('Сохранение шаблона не меняет Telegram. Для обновления очереди используйте вкладку 5.'))
+        layout.addWidget(QLabel('Сохранение шаблона не меняет Telegram. Для обновления очереди используйте вкладку «Очередь Telegram».'))
         actions = QHBoxLayout()
         self.button('Предпросмотр обновления связанных сообщений', self.prepare_updates, actions)
         self.button('Предпросмотр незавершённых изменений', lambda: self.run('pending_changes', self.selected_chats()), actions)
@@ -923,7 +1054,7 @@ class Window(QMainWindow):
         layout.addWidget(self.change_preview)
 
     def schedule_page(self):
-        layout = self.page('4. Расписание')
+        layout = self.page('5. Расписание')
         self.schedule_tab = layout.parentWidget()
         form = QFormLayout()
         self.start = QDateTimeEdit(QDateTime.currentDateTime().addSecs(600))
@@ -1034,7 +1165,7 @@ class Window(QMainWindow):
         self.schedule_report_panel.setVisible(bool(lines))
 
     def queue_page(self):
-        layout = self.page('5. Очередь Telegram')
+        layout = self.page('6. Очередь Telegram')
         layout.addWidget(QLabel('Здесь реальные сообщения из выбранных групп, включая созданные вручную. Выделите строки (Ctrl/Shift).\n'
                                 'Редактируйте одно сообщение или замените несколько выбранным шаблоном. Даты и повторы сохраняются.'))
         row = QHBoxLayout()
@@ -1151,7 +1282,7 @@ class Window(QMainWindow):
     def template_lock(self):
         imported = self.template_format.currentData() == 'telegram'
         self.text.setReadOnly(imported)
-        self.template_format.setEnabled(not imported and not self.busy)
+        self.template_format.setEnabled(not imported and self.can_edit_locally())
         raw = self.config.get('template_entities', {}).get(self.template.currentText(), '[]')
         try:
             count = sum(e.get('_') == 'MessageEntityCustomEmoji' for e in json.loads(raw)) if imported else 0
@@ -1193,7 +1324,8 @@ class Window(QMainWindow):
         self.log('Оригинальный текст и форматирование импортированы из «Избранного».')
 
     def copy_template(self):
-        profiles = [p for p in self.profiles.active_profiles() if p['id'] != self.profiles.data['active']]
+        self.refresh_profiles()
+        profiles = [p for p in self.profiles.active_profiles() if p['id'] != self.profile_id]
         if not profiles:
             QMessageBox.information(self, 'Аккаунты', 'Сначала добавьте второй профиль на вкладке 1.')
             return
@@ -1204,9 +1336,15 @@ class Window(QMainWindow):
         name = self.template.currentText()
         offer = self.offers()[name]
         parse_offer(offer)
-        path = self.profiles.path(profiles[labels.index(selected)]['id']) / 'settings.json'
-        config = load_settings(path)
+        ident = profiles[labels.index(selected)]['id']
+        other = self.account_windows.get(ident)
+        path = self.profiles.path(ident) / 'settings.json'
+        config = other.config if other else load_settings(path)
         if name in config['templates'] and not self.confirm('Заменить одноимённый шаблон в выбранном профиле? Telegram не изменится.'):
+            return
+        if other:
+            other.install_template(name, offer)
+            self.log('Шаблон скопирован в открытый аккаунт.')
             return
         remember_versions(config)
         config['templates'][name] = offer['text']
@@ -1295,10 +1433,11 @@ class Window(QMainWindow):
         if method not in PRE_AUTH_METHODS and not self.loaded:
             QMessageBox.information(self, 'Вход', 'Сначала подключите аккаунт на вкладке 1.')
             return
-        if method in ('prepare', 'resume', 'queues', 'clear_progress', 'prepare_updates', 'pending_changes') and not args[0]:
+        if method in ('prepare', 'resume', 'queues', 'clear_progress', 'prepare_updates', 'pending_changes', 'read_slow_modes') and not args[0]:
             QMessageBox.information(self, 'Группы', 'Выберите хотя бы одну группу.')
             return
         self.busy = True
+        self.operation = method
         self.schedule_operation = method in ('prepare', 'execute', 'resume')
         if method in ('prepare', 'resume'):
             self.schedule_reports.clear()
@@ -1315,27 +1454,36 @@ class Window(QMainWindow):
         if method in ('connect', 'connect_qr'):
             self.loaded = False
         self.enable_editing(False)
-        self.status.setText('Выполняется… Прогресс во вкладке «Журнал». Можно остановить.')
+        self.status.setText('Выполняется задача этого аккаунта. Другой аккаунт можно открыть в отдельном окне.')
         self.worker.options = {'pause': self.pause.value(), 'create_pause': self.create_pause.value(),
                                'test_mode': self.test_mode.isChecked(), 'margin': self.margin.value()}
         self.worker.submit(method, *args)
 
+    def can_edit_locally(self):
+        return not self.busy or self.operation in ('execute', 'resume', 'read_slow_modes')
+
     def enable_editing(self, enabled):
+        local = self.can_edit_locally()
         for button in self.controls:
-            button.setEnabled(enabled)
-        for widget in (self.api_id, self.api_hash, self.phone, self.pause, self.chats,
-                       self.template, self.text, self.start, self.mode, self.cap, self.queue, self.include_existing,
-                       self.profile, self.create_pause, self.zone, self.test_mode, self.margin, self.template_format,
-                       self.cleanup_table, self.cleanup_search, self.cleanup_kind, self.cleanup_folder, self.cleanup_sort):
+            button.setEnabled(enabled or (local and button in self.local_controls))
+        for widget in (self.chats, self.selected_groups_table, self.template, self.text,
+                       self.start, self.mode, self.cap, self.include_existing, self.profile,
+                       self.pause, self.create_pause, self.zone, self.test_mode, self.margin):
+            widget.setEnabled(local)
+        for widget in (self.api_id, self.api_hash, self.phone, self.queue, self.cleanup_table,
+                       self.cleanup_search, self.cleanup_kind, self.cleanup_folder, self.cleanup_sort):
             widget.setEnabled(enabled)
+        have_groups = bool(self.selected_chat_rows())
+        self.all_groups_template.setEnabled(local and have_groups)
+        self.all_groups_interval.setEnabled(local and have_groups)
         self.template_lock()
 
     def connect_account(self):
         if not self.save():
             return
         if not self.api_config:
-            QMessageBox.warning(self, 'API', 'Один раз сохраните API ID и API Hash во вкладке 8 «Общие настройки».')
-            self.tabs.setCurrentIndex(7)
+            QMessageBox.warning(self, 'API', 'Один раз сохраните API ID и API Hash во вкладке «Общие настройки».')
+            self.tabs.setCurrentWidget(self.settings_tab)
             return
         self.run('connect', '', '', self.phone.text().strip(), self.pause.value())
 
@@ -1343,8 +1491,8 @@ class Window(QMainWindow):
         if not self.save():
             return
         if not self.api_config:
-            QMessageBox.warning(self, 'API', 'Один раз сохраните API ID и API Hash во вкладке 8 «Общие настройки».')
-            self.tabs.setCurrentIndex(7)
+            QMessageBox.warning(self, 'API', 'Один раз сохраните API ID и API Hash во вкладке «Общие настройки».')
+            self.tabs.setCurrentWidget(self.settings_tab)
             return
         self.run('connect_qr', '', '', self.pause.value())
 
@@ -1596,15 +1744,15 @@ class Window(QMainWindow):
             self.log('Запрошена остановка. Уже начатый запрос может завершиться на сервере.')
 
     def log(self, message):
-        label = next((p['name'] for p in self.profiles.data['profiles']
-                      if p['id'] == self.profiles.data['active']), 'Аккаунт')
-        message = f'[{label}] {message}'
+        message = f'[{self.account_name}] {message}'
         logging.info(message)
         if self.busy:
             self.status.setText(message)
         self.journal.appendPlainText(f'{datetime.now():%H:%M:%S}  {message}')
 
     def result(self, result):
+        finished_method = self.operation
+        self.operation = None
         self.busy = False
         if self.qr_dialog and result.get('auth') != 'qr':
             self.qr_dialog.close()
@@ -1615,7 +1763,8 @@ class Window(QMainWindow):
             self.schedule_reports[report['chat']] = report
         if self.schedule_operation and self.schedule_reports:
             self.show_schedule_reports()
-            self.tabs.setCurrentWidget(self.schedule_tab)
+            if finished_method not in ('execute', 'resume'):
+                self.tabs.setCurrentWidget(self.schedule_tab)
         failed_groups = sum(bool(r.get('error')) for r in self.schedule_reports.values()) if self.schedule_operation else 0
         summary = result.get('done', '')
         if failed_groups:
@@ -1633,11 +1782,17 @@ class Window(QMainWindow):
                 ident = int(self.chat_key(row))
                 if ident in slow_modes:
                     self.chats.setItem(row, 6, QTableWidgetItem(str(slow_modes[ident])))
+        if 'slow_modes' in result or any('slow' in r for r in result.get('schedule_reports', [])):
+            self.refresh_selected_groups_tab()
         if 'preflight' in result:
             self.preview.setPlainText('\n\n'.join(result['preflight']) or 'Выберите группы для проверки.')
             self.tabs.setCurrentWidget(self.schedule_tab)
         self.enable_editing(True)
         self.status.setText('Готово • ' + ('аккаунт подключён' if self.loaded else 'ожидается вход'))
+        if finished_method == 'read_slow_modes' and 'slow_modes' in result:
+            failures = sum(bool(r.get('error')) for r in result['chat_reports'])
+            self.status.setText(f"Slow mode проверен для групп: {len(result['slow_modes'])}." +
+                                (f' Не удалось проверить: {failures}. Подробности в журнале.' if failures else ''))
         for report in result.get('chat_reports', []):
             self.log(f"Группа {report['chat']}: {report['status']}")
             for row in range(self.chats.rowCount()):
@@ -1661,10 +1816,10 @@ class Window(QMainWindow):
             if not self.schedule_operation:
                 self.receive_progress({**self.progress_state, 'status': result['error']})
             self.log(result['error'])
-            QMessageBox.warning(self, 'Операция остановлена', result['error'])
-        elif result.get('profile_switched'):
-            self.profiles.select(self.pending_profile)
-            self.load_profile_view()
+            if finished_method not in ('execute', 'resume') or self.isActiveWindow():
+                QMessageBox.warning(self, 'Операция остановлена', result['error'])
+            else:
+                self.status.setText('Операция остановлена. Подробности в журнале.')
         elif result.get('auth') == 'qr':
             self.auth_stage = 'qr'
             self.show_qr_login(result['qr_url'])
@@ -1675,24 +1830,12 @@ class Window(QMainWindow):
                 QMessageBox.information(self, 'Код запрошен', result['code_delivery'])
             self.auth_input()
         elif result.get('auth') == 'ready':
-            self.profiles = Profiles(self.root_directory)
-            identity = result.get('account_id')
-            other = next((p for p in self.profiles.active_profiles()
-                          if p['id'] != self.profiles.data['active'] and p.get('account_id') == identity), None) if identity else None
-            if other:
-                self.loaded = False
-                QMessageBox.warning(self, 'Аккаунт уже добавлен', f"Используйте профиль «{other['name']}», чтобы не создавать дубли расписаний.")
-                return
-            for profile in self.profiles.data['profiles']:
-                if profile['id'] == self.profiles.data['active']:
-                    profile['account_id'] = identity
-            self.profiles.save()
             self.loaded = True
             self.auth_stage = None
             self.status.setText(f"Подключено • Premium: {'да' if result['premium'] else 'нет'} • "
                                 f"Telethon {result['version']} • repeat API: {'есть' if result['repeat'] else 'нет'}")
             self.log(self.status.text())
-            self.tabs.setCurrentIndex(1)
+            self.tabs.setCurrentWidget(self.chats_tab)
             QTimer.singleShot(0, lambda: self.run('dialogs'))
         elif 'account_dialogs' in result:
             self.cleanup_rows = list(result['account_dialogs'])
@@ -1754,8 +1897,9 @@ class Window(QMainWindow):
                     self.chats.setItem(row, 9, count_item)
             self.order_chat_rows()
             self.filter_chats()
+            self.refresh_selected_groups_tab()
             self.log(f"Загружено групп: {len(result['dialogs'])}")
-            self.log('Список групп загружен. Для проверки отложек отметьте нужные группы и нажмите «Обновить очередь выбранных групп» на вкладке 5.')
+            self.log('Список групп загружен. Для проверки отложек отметьте нужные группы и нажмите «Обновить очередь выбранных групп» на вкладке «Очередь Telegram».')
         elif 'plan' in result:
             self.plan = result['plan']
             lines = []
@@ -1784,7 +1928,7 @@ class Window(QMainWindow):
                           'БЫЛО (текст):', row['text'], 'СТАНЕТ (текст):', change.get('text', ''),
                           'TELEGRAM HTML БЫЛО:', telegram_html.unparse(row['text'], decode(row.get('entities'))), 'TELEGRAM HTML СТАНЕТ:', telegram_html.unparse(change.get('text', row['text']), decode(change.get('entities', row.get('entities')))), '-' * 60]
             self.change_preview.setPlainText('\n'.join(lines) if lines else 'Нет связанных сообщений, требующих изменения. Проверьте связи во вкладке очереди.')
-            self.tabs.setCurrentIndex(2)
+            self.tabs.setCurrentWidget(self.template_tab)
         elif 'queue' in result:
             self.queue.clearSelection()
             self.queue_rows = sorted(result['queue'], key=lambda r: (r['stamp'], r['chat'], r['id']))
@@ -1799,6 +1943,9 @@ class Window(QMainWindow):
             self.filter_queue()
         if 'done' in result:
             self.log(result['done'])
+            self.status.setText(summary)
+            if finished_method in ('execute', 'resume') and not self.isActiveWindow():
+                return
             if failed_groups:
                 QMessageBox.warning(self, 'Завершено с ошибками', summary)
             else:
@@ -1806,16 +1953,19 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         if self.busy:
-            self.cancel()
-            QMessageBox.information(self, 'Остановка', 'Дождитесь окончания текущего запроса, затем закройте окно снова.')
+            QMessageBox.information(self, 'Работа продолжается',
+                                    'Сверните окно, чтобы задача продолжалась, или остановите операцию перед закрытием.')
             event.ignore()
             return
-        self.save()
+        if not self.save():
+            event.ignore()
+            return
         try:
             self.worker.shutdown()
         except Exception:
             event.ignore()
             return
+        self.account_windows.pop(self.profile_id, None)
         event.accept()
 
 
