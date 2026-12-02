@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QTimeEdit, QSystemTrayIcon, QStyle, QFileDialog)
 
 from storage import data_dir, save_json
+from planner import MIN_COOLDOWN_MINUTES
 from engine import Engine, Stopped, capability, error_description
 from profiles import Profiles, Vault, load_settings
 from desktop_shortcut import create_desktop_shortcut
@@ -141,7 +142,7 @@ class Window(QMainWindow):
         self.schedule_reports = {}
         self.schedule_operation = False
         self.changes = []
-        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.4')
+        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.4.1')
         self.resize(1200, 850)
         root = QWidget()
         self.setCentralWidget(root)
@@ -563,7 +564,7 @@ class Window(QMainWindow):
     def chats_page(self):
         layout = self.page('2. Группы и разрешения')
         layout.addWidget(QLabel('Выберите группы галочками. Разрешение администратора подтверждаете вы; правила Telegram API не сообщает.\n'
-                                'Интервал = max(15 мин, slow mode, ваше ограничение) + выбранный запас (по умолчанию 60 с). Форумы и каналы исключены из MVP.'))
+                                f'Интервал = max({MIN_COOLDOWN_MINUTES} мин, slow mode, ваше ограничение) + выбранный запас (по умолчанию 60 с). Форумы и каналы исключены из MVP.'))
         self.button('Загрузить / обновить группы Telegram', lambda: self.run('dialogs'), layout)
         self.chat_search = QLineEdit()
         self.chat_search.setPlaceholderText('Поиск по названию чата…')
@@ -1565,7 +1566,7 @@ class Window(QMainWindow):
                     self.chats.setItem(row, 1, title)
                     manual = QSpinBox()
                     manual.setRange(0, 10080)
-                    manual.setValue(saved.get('manual', 15))
+                    manual.setValue(saved.get('manual', MIN_COOLDOWN_MINUTES))
                     self.chats.setCellWidget(row, 3, manual)
                     self.chats.setItem(row, 4, QTableWidgetItem(saved.get('rules', '')))
                     assigned = QComboBox()

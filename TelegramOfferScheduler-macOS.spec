@@ -46,8 +46,8 @@ app = BUNDLE(
     bundle_identifier='com.telegramofferscheduler.desktop',
     info_plist={
         'CFBundleDisplayName': 'Telegram Offer Scheduler',
-        'CFBundleShortVersionString': '4.4',
-        'CFBundleVersion': '4.4',
+        'CFBundleShortVersionString': '4.4.1',
+        'CFBundleVersion': '4.4.1',
         'LSMinimumSystemVersion': '12.0',
         'NSHighResolutionCapable': True,
     },

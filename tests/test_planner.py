@@ -15,7 +15,9 @@ class PlannerTests(unittest.TestCase):
         self.assertGreaterEqual(slots[0] + DAY - slots[-1], 1860)
 
     def test_slow_manual_and_floor(self):
-        self.assertEqual(interval_seconds(0, 0), 960)
+        self.assertEqual(interval_seconds(0, 0), 120)
+        self.assertEqual(interval_seconds(0, 15), 960)
+        self.assertEqual(make_slots(100_120, 100_000, 120, limit=2), [100_120, 100_240])
         self.assertEqual(interval_seconds(3600, 15), 3660)
         self.assertEqual(interval_seconds(900, 120), 7260)
 
@@ -36,7 +38,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(len(slots), 89)
 
     def test_invalid_dates_intervals_text(self):
-        for start, interval in [(100_000, 960), (200_000, 960), (100_120, 86460), (100_120, 900)]:
+        for start, interval in [(100_000, 960), (200_000, 960), (100_120, 86460), (100_120, 119)]:
             with self.assertRaises(ValueError):
                 make_slots(start, 100_000, interval)
         for text in ['', '😀' * 2049]:

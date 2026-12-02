@@ -1,11 +1,18 @@
 """Pure schedule calculations. All times are UTC epoch seconds."""
 DAY = 86400
+MIN_COOLDOWN_MINUTES = 1
+MIN_MARGIN_SECONDS = 60
+MIN_INTERVAL_SECONDS = MIN_COOLDOWN_MINUTES * 60 + MIN_MARGIN_SECONDS
 
 
-def interval_seconds(slowmode: int, manual_minutes: int, margin: int = 60) -> int:
-    if slowmode < 0 or manual_minutes < 0 or margin < 60:
+def base_cooldown_seconds(slowmode: int, manual_minutes: int) -> int:
+    return max(MIN_COOLDOWN_MINUTES * 60, slowmode, manual_minutes * 60)
+
+
+def interval_seconds(slowmode: int, manual_minutes: int, margin: int = MIN_MARGIN_SECONDS) -> int:
+    if slowmode < 0 or manual_minutes < 0 or margin < MIN_MARGIN_SECONDS:
         raise ValueError('Интервал не может быть отрицательным')
-    return max(900, slowmode, manual_minutes * 60) + int(margin)
+    return base_cooldown_seconds(slowmode, manual_minutes) + int(margin)
 
 
 def distance(a: int, b: int) -> int:
@@ -18,8 +25,8 @@ def make_slots(start: int, now: int, interval: int, occupied=(), limit=90, allow
         raise ValueError('Начало должно быть от +1 минуты до +24 часов')
     if interval > DAY:
         raise ValueError('Интервал больше суток: ежедневный повтор невозможен')
-    if interval < 960:
-        raise ValueError('Минимальный интервал с запасом — 16 минут')
+    if interval < MIN_INTERVAL_SECONDS:
+        raise ValueError(f'Минимальный интервал с запасом — {MIN_INTERVAL_SECONDS // 60} мин.')
     if limit <= 0:
         return []
     # Existing phases split the circle into free arcs. An optimum can start at

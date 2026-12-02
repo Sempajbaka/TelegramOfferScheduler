@@ -1,11 +1,11 @@
 """Read-only cycle diagnosis. Queue presence never proves delivery."""
-from planner import DAY
+from planner import DAY, MIN_MARGIN_SECONDS, base_cooldown_seconds
 from synchronization import reconcile
 
 
-def diagnose(jobs, messages, slow, allowed, margin=60):
+def diagnose(jobs, messages, slow, allowed, margin=MIN_MARGIN_SECONDS):
     matched, issues = reconcile(jobs, messages)
-    base = max(900, slow, int(allowed) * 60)
+    base = base_cooldown_seconds(slow, int(allowed))
     lines = []
     for job in jobs:
         if job['state'] in ('deleted', 'cancelled'):

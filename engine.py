@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import telethon
 from telethon import TelegramClient, functions, types, utils, errors, events
 from telethon.sessions import StringSession
-from planner import DAY, interval_seconds, make_slots, distance, validate_text
+from planner import DAY, MIN_COOLDOWN_MINUTES, interval_seconds, make_slots, distance, validate_text
 from storage import Store
 from profiles import Vault, Profiles
 from synchronization import reconcile, compatible
@@ -887,7 +887,7 @@ class Engine:
                 messages = await self.history(chat['id'])
                 linked, issues = self.sync(chat['id'], messages)
                 slow = await self.slowmode(chat['id'])
-                diagnosis = diagnose(self.store.jobs(chat['id']), messages, slow, chat.get('manual', 15), self.margin)
+                diagnosis = diagnose(self.store.jobs(chat['id']), messages, slow, chat.get('manual', MIN_COOLDOWN_MINUTES), self.margin)
                 diagnostic_lines += [f"{chat['title']} / {chat['id']}", *diagnosis['lines'], '']
                 observed = self.store.db.execute('SELECT COUNT(*) FROM meta WHERE key LIKE ?', (f"delivery:{chat['id']}:%",)).fetchone()[0]
                 diagnostic_lines.append(f'Подтверждено полученными серверными событиями: {observed} отправок за время наблюдений. Это не полный итог за время отключения приложения.')
@@ -908,7 +908,7 @@ class Engine:
                              'repeat': getattr(msg, 'schedule_repeat_period', None) or 0,
                              'entities': encode(getattr(msg, 'entities', None)), 'media': msg.media is not None, 'job_stamp': job['stamp'] if job else None,
                              'template_id': job.get('template_id') if job else None,
-                             'manual': chat.get('manual', 15), 'slow': slow,
+                             'manual': chat.get('manual', MIN_COOLDOWN_MINUTES), 'slow': slow,
                              'allowed': chat.get('allowed', False)})
                 rows[-1].update(window_start=chat.get('window_start', 0), window_end=chat.get('window_end', 0))
                 rows[-1]['issue'] = operation_issues.get((chat['id'], msg.id)) or (job.get('error') or '' if job else 'Не связано с локальным планом')
@@ -999,7 +999,7 @@ class Engine:
         result = await self.apply_changes(changes)
         # Refresh every chat shown in the table, not just the modified selection.
         chats = {row['chat']: {'id': row['chat'], 'title': row['title'],
-                 'allowed': row.get('allowed', False), 'manual': row.get('manual', 15),
+                 'allowed': row.get('allowed', False), 'manual': row.get('manual', MIN_COOLDOWN_MINUTES),
                  'window_start': row.get('window_start', 0), 'window_end': row.get('window_end', 0)}
                  for row in [*self.queue_cache, *selected]}
         refreshed = await self.queues(list(chats.values()))
@@ -1040,7 +1040,7 @@ class Engine:
         result = await self.apply_changes(changes)
         self.change_plan = []
         chats = {row['chat']: {'id': row['chat'], 'title': row['title'], 'allowed': row.get('allowed', False),
-                             'manual': row.get('manual', 15), 'window_start': row.get('window_start', 0),
+                             'manual': row.get('manual', MIN_COOLDOWN_MINUTES), 'window_start': row.get('window_start', 0),
                              'window_end': row.get('window_end', 0)} for row in [*self.queue_cache, *(c['row'] for c in changes)]}
         if chats:
             refreshed = await self.queues(list(chats.values()))
@@ -1152,7 +1152,7 @@ class Engine:
             if action == 'repeat_daily':
                 if not row.get('allowed'):
                     raise ValueError('Подтвердите разрешение администратора')
-                interval = interval_seconds(await self.slowmode(row['chat']), row.get('manual', 15), self.margin)
+                interval = interval_seconds(await self.slowmode(row['chat']), row.get('manual', MIN_COOLDOWN_MINUTES), self.margin)
                 if interval > DAY or any(distance(stamp, int(m.date.timestamp())) < interval for m in remote if m.id != current.id):
                     raise ValueError('Ежедневный повтор нарушит интервал с другими сообщениями')
             if current.message != target_text or old_repeat != target_repeat or not same_entities(current, target_entities) or int(current.date.timestamp()) != stamp:
@@ -1196,7 +1196,7 @@ class Engine:
             remote = await self.history(chat)
             positions = {m.id: int(m.date.timestamp()) for m in remote}
             repeats = {m.id: getattr(m, 'schedule_repeat_period', 0) or 0 for m in remote}
-            interval = interval_seconds(await self.slowmode(chat), batch[0]['row'].get('manual', 15), self.margin)
+            interval = interval_seconds(await self.slowmode(chat), batch[0]['row'].get('manual', MIN_COOLDOWN_MINUTES), self.margin)
             earliest = await self.earliest(chat, interval)
             for change in batch:
                 row, target = change['row'], change['target_stamp']
