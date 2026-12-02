@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
 import uuid
 
@@ -118,6 +119,8 @@ class Vault:
 
 
 class Profiles:
+    lock = threading.RLock()
+
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)

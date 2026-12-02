@@ -327,7 +327,8 @@ class Engine:
         if me.bot:
             raise ValueError('Нужен пользовательский аккаунт, не бот')
         if self.registry_root:
-            Profiles(self.registry_root).claim(self.directory, me.id)
+            with Profiles.lock:
+                Profiles(self.registry_root).claim(self.directory, me.id)
         self.identity_verified = True
         self.store.meta('account', me.id)
         self.premium = bool(me.premium)
@@ -604,6 +605,28 @@ class Engine:
             return getattr(full.full_chat, 'slowmode_seconds', None) or 0
         return 0
 
+    async def read_slow_modes(self, chats):
+        await self.account()
+        reports, modes = [], {}
+        self.completed, self.total = 0, len(chats)
+        self.progress_unit = 'групп проверено'
+        for chat in chats:
+            ident = chat['id']
+            self.report_progress(chat=ident, title=chat['title'], phase='Проверка slow mode')
+            try:
+                seconds = await self.slowmode(ident)
+            except SCHEDULE_ERRORS as exc:
+                reports.append({'chat': ident, 'error': True,
+                                'status': str(exc) if isinstance(exc, ValueError) else error_description(exc)})
+                if self.network_stalled or getattr(exc, 'code', None) == 401:
+                    raise
+            else:
+                modes[ident] = seconds
+                reports.append({'chat': ident, 'slow': seconds, 'status': f'Slow mode Telegram: {seconds} с'})
+            self.completed += 1
+            self.report_progress()
+        return {'slow_modes': modes, 'chat_reports': reports}
+
     async def earliest(self, chat, interval):
         recent = await self.rpc(functions.messages.SearchRequest(
             peer=self.peer(chat), q='', from_id=types.InputPeerSelf(),
@@ -839,7 +862,7 @@ class Engine:
                     previous_pause = self.pause
                     self.pause = self.create_pause
                     try:
-                        await send()
+                        response = await send()
                     finally:
                         self.pause = previous_pause
                 except errors.RPCError as exc:
@@ -847,12 +870,33 @@ class Engine:
                     definitive = getattr(exc, 'code', 500) < 500
                     self.store.update(chat, j['stamp'], state='pending' if definitive else 'sending', error=type(exc).__name__)
                     raise
+                acknowledged = self.acknowledged_schedule(chat, j, response)
+                if acknowledged is not None:
+                    remote.append(acknowledged)
+                    self.verify(chat, j, acknowledged)
+                    continue
                 remote = await self.history(chat)
                 matches = [m for m in remote if int(m.date.timestamp()) == j['stamp'] and m.message == j['text']]
                 if len(matches) != 1:
                     raise ValueError('Серверная очередь не подтвердила единственное сообщение. Остановлено без повторной отправки.')
                 self.verify(chat, j, matches[0])
         return {'done': 'Продолжение завершено; уже подтверждённые слоты повторно не создавались.'}
+
+    @staticmethod
+    def acknowledged_schedule(chat, job, response):
+        matches = []
+        for update in getattr(response, 'updates', ()) or ():
+            if not isinstance(update, types.UpdateNewScheduledMessage):
+                continue
+            message = update.message
+            date = getattr(message, 'date', None)
+            if (getattr(message, 'peer_id', None) is not None and utils.get_peer_id(message.peer_id) == chat
+                    and date is not None and int(date.timestamp()) == job['stamp']
+                    and getattr(message, 'message', None) == job['text']
+                    and (getattr(message, 'schedule_repeat_period', None) or 0) == job['repeat']
+                    and same_entities(message, job.get('entities'))):
+                matches.append(message)
+        return matches[0] if len(matches) == 1 else None
 
     def verify(self, chat, job, msg):
         actual = getattr(msg, 'schedule_repeat_period', None) or 0
