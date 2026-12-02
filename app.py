@@ -141,7 +141,7 @@ class Window(QMainWindow):
         self.schedule_reports = {}
         self.schedule_operation = False
         self.changes = []
-        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.3')
+        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.4')
         self.resize(1200, 850)
         root = QWidget()
         self.setCentralWidget(root)
