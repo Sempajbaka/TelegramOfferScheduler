@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QFormLayout, QLineEdit, QPushButton, QLabel, QTabWidget, QTableWidget, QTableWidgetItem,
     QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox, QDateTimeEdit, QCheckBox,
     QMessageBox, QInputDialog, QAbstractItemView, QHeaderView, QTextBrowser, QProgressBar, QDialog, QDialogButtonBox,
-    QTimeEdit, QSystemTrayIcon, QStyle, QFileDialog)
+    QTimeEdit, QSystemTrayIcon, QStyle, QFileDialog, QSplitter)
 
 from storage import data_dir, save_json
 from planner import MIN_COOLDOWN_MINUTES
@@ -142,7 +142,7 @@ class Window(QMainWindow):
         self.schedule_reports = {}
         self.schedule_operation = False
         self.changes = []
-        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.4.1')
+        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.4.2')
         self.resize(1200, 850)
         root = QWidget()
         self.setCentralWidget(root)
@@ -457,7 +457,7 @@ class Window(QMainWindow):
         self.preview.clear()
         self.schedule_reports.clear()
         self.schedule_summary.clear()
-        self.schedule_summary.hide()
+        self.schedule_report_panel.hide()
         self.include_existing.setChecked(False)
         self.change_preview.clear()
         self.api_hash.clear()
@@ -813,6 +813,7 @@ class Window(QMainWindow):
 
     def schedule_page(self):
         layout = self.page('4. Расписание')
+        self.schedule_tab = layout.parentWidget()
         form = QFormLayout()
         self.start = QDateTimeEdit(QDateTime.currentDateTime().addSecs(600))
         self.start.setDisplayFormat('dd.MM.yyyy HH:mm:ss')
@@ -827,8 +828,6 @@ class Window(QMainWindow):
         form.addRow('Режим', self.mode)
         form.addRow('Собственный предел общей очереди в группе', self.cap)
         layout.addLayout(form)
-        layout.addWidget(QLabel('100 — защитный предел приложения, не обещание квоты Telegram. Сервер может остановить заполнение раньше.\n'
-                                'Кнопка заполнения подготовит максимум доступных ежедневных слотов, сохранив существующие отложки.'))
         self.fill_status = QLabel()
         layout.addWidget(self.fill_status)
         self.include_existing = QCheckBox('Дополнять очереди групп, где уже создан план')
@@ -844,16 +843,61 @@ class Window(QMainWindow):
         self.execute_button = self.button('Подтвердить создание плана…', self.execute, actions)
         self.button('Продолжить сохранённый план…', self.resume, actions)
         layout.addLayout(actions)
-        self.schedule_summary = QPlainTextEdit()
-        self.schedule_summary.setReadOnly(True)
-        self.schedule_summary.setMaximumHeight(125)
-        self.schedule_summary.setAccessibleName('Результаты по группам')
-        self.schedule_summary.hide()
-        layout.addWidget(self.schedule_summary)
-        self.preview = QPlainTextEdit()
-        self.preview.setReadOnly(True)
-        layout.addWidget(self.preview)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(8)
+        self.schedule_report_panel, self.schedule_summary = self.schedule_text_panel('Результаты по группам')
+        plan_panel, self.preview = self.schedule_text_panel('Предпросмотр плана')
+        self.preview.setPlaceholderText('Подготовьте план, чтобы увидеть расписание.')
+        splitter.addWidget(self.schedule_report_panel)
+        splitter.addWidget(plan_panel)
+        splitter.setSizes([250, 500])
+        splitter.handle(1).setToolTip('Перетащите границу, чтобы изменить высоту отчёта и плана.')
+        self.schedule_report_panel.hide()
+        layout.addWidget(splitter, 1)
         self.button('Сбросить локальный план при пустой очереди…', self.clear_progress, layout)
+
+    def schedule_text_panel(self, title):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        header = QHBoxLayout()
+        header.addWidget(QLabel(title), 1)
+        expand = QPushButton('Развернуть')
+        expand.setAccessibleName(f'Развернуть: {title}')
+        header.addWidget(expand)
+        layout.addLayout(header)
+
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setAccessibleName(title)
+        layout.addWidget(view, 1)
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.setWindowFlag(Qt.WindowType.WindowMinMaxButtonsHint)
+        dialog.resize(900, 650)
+        dialog_layout = QVBoxLayout(dialog)
+        full_view = QPlainTextEdit()
+        full_view.setReadOnly(True)
+        full_view.setAccessibleName(title)
+        full_view.setDocument(view.document())
+        dialog_layout.addWidget(full_view, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        dialog_layout.addWidget(buttons)
+
+        def show_expanded():
+            dialog.showMaximized()
+            dialog.raise_()
+            dialog.activateWindow()
+            full_view.verticalScrollBar().setValue(view.verticalScrollBar().value())
+            full_view.setFocus()
+
+        expand.setEnabled(False)
+        view.textChanged.connect(lambda: expand.setEnabled(not view.document().isEmpty()))
+        expand.clicked.connect(show_expanded)
+        return panel, view
 
     def schedule_report_status(self, report):
         status = report['status']
@@ -867,8 +911,8 @@ class Window(QMainWindow):
         lines = [f"{report['title']} (ID {report['chat']}) • {report['phase']}\n"
                  f"{'Ошибка — ' if report.get('error') else ''}{self.schedule_report_status(report)}"
                  for report in reports]
-        self.schedule_summary.setPlainText('Результаты по группам\n\n' + '\n\n'.join(lines))
-        self.schedule_summary.setVisible(bool(lines))
+        self.schedule_summary.setPlainText('\n\n'.join(lines))
+        self.schedule_report_panel.setVisible(bool(lines))
 
     def queue_page(self):
         layout = self.page('5. Очередь Telegram')
@@ -1137,7 +1181,7 @@ class Window(QMainWindow):
         if method in ('prepare', 'resume'):
             self.schedule_reports.clear()
             self.schedule_summary.clear()
-            self.schedule_summary.hide()
+            self.schedule_report_panel.hide()
         if method == 'prepare':
             self.preview.clear()
             self.include_existing.setChecked(False)
@@ -1252,8 +1296,9 @@ class Window(QMainWindow):
         elif self.cap.value() == 1:
             message = 'Предел очереди = 1: остальные слоты не будут созданы. Кнопка заполнения ниже установит полный предел.'
         else:
-            message = f'Полный режим: расчёт всех доступных слотов. Предел общей очереди: {self.cap.value()}; существующие сообщения учитываются.'
+            message = ''
         self.fill_status.setText(message)
+        self.fill_status.setVisible(bool(message))
 
     def prepare_full_queue(self):
         if not self.loaded:
@@ -1448,7 +1493,7 @@ class Window(QMainWindow):
             self.schedule_reports[report['chat']] = report
         if self.schedule_operation and self.schedule_reports:
             self.show_schedule_reports()
-            self.tabs.setCurrentWidget(self.schedule_summary.parentWidget())
+            self.tabs.setCurrentWidget(self.schedule_tab)
         failed_groups = sum(bool(r.get('error')) for r in self.schedule_reports.values()) if self.schedule_operation else 0
         summary = result.get('done', '')
         if failed_groups:
@@ -1461,7 +1506,7 @@ class Window(QMainWindow):
             self.notify_windows(title, result.get('error') or summary)
         if 'preflight' in result:
             self.preview.setPlainText('\n\n'.join(result['preflight']) or 'Выберите группы для проверки.')
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentWidget(self.schedule_tab)
         self.enable_editing(True)
         self.status.setText('Готово • ' + ('аккаунт подключён' if self.loaded else 'ожидается вход'))
         for report in result.get('chat_reports', []):
@@ -1602,7 +1647,7 @@ class Window(QMainWindow):
                               telegram_html.unparse(content['text'], decode(content.get('entities')))]
                 lines += ['-' * 65]
             self.preview.setPlainText('\n'.join(lines) if lines else 'В плане нет новых слотов.')
-            self.tabs.setCurrentWidget(self.preview.parentWidget())
+            self.tabs.setCurrentWidget(self.schedule_tab)
         elif 'changes' in result:
             self.changes = result['changes']
             lines = []
