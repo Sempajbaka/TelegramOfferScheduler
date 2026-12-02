@@ -661,9 +661,11 @@ class Engine:
             self.completed += 1
             if plan['slots']:
                 output.append(plan)
-                reports.append(self.schedule_report(chat, phase, f"Подготовлено новых слотов: {len(plan['slots'])}"))
+                reports.append(self.schedule_report(chat, phase, f"Подготовлено новых слотов: {len(plan['slots'])}",
+                                                    slow=plan['slow']))
             else:
-                reports.append(self.schedule_report(chat, phase, 'Нет свободных слотов с учётом интервалов и предела очереди.', skipped=True))
+                reports.append(self.schedule_report(chat, phase, 'Нет свободных слотов с учётом интервалов и предела очереди.',
+                                                    slow=plan['slow'], skipped=True))
         self.mutation_limit([p['chat'] for p in output], sum(len(p['slots']) for p in output))
         self.plan = output
         return {'plan': output, 'schedule_reports': reports}
@@ -932,7 +934,7 @@ class Engine:
         return {'queue': rows, 'chat_reports': reports, 'diagnostics': diagnostic_lines}
 
     async def preflight(self, chats, templates, start, repeat, cap, pause):
-        reports = []
+        reports, slow_modes = [], {}
         self.plan = []
         self.pause = max(1, min(60, float(pause)))
         await self.account()
@@ -945,10 +947,12 @@ class Engine:
                 jobs = self.store.jobs(chat['id'])
                 active = [j for j in jobs if j['state'] not in ('deleted', 'cancelled')]
                 p = await self._plan_chat(chat, templates, start, repeat, cap, now, jobs, active)
-                reports.append(f"{chat['title']}: {rights}; в очереди {p['existing']}; можно подготовить {len(p['slots'])}; интервал {p['interval']//60} мин. Фактическую квоту подтвердит Telegram при создании.")
+                slow_modes[chat['id']] = p['slow']
+                reports.append(f"{chat['title']}: {rights}; slow mode {p['slow']} с; интервал {p['interval']} с; "
+                               f"в очереди {p['existing']}; можно подготовить {len(p['slots'])}.")
             except (ValueError, errors.RPCError) as exc:
                 reports.append(f"{chat['title']}: НЕ ГОТОВО — {str(exc) if isinstance(exc, ValueError) else error_description(exc)}")
-        return {'preflight': reports}
+        return {'preflight': reports, 'slow_modes': slow_modes}
 
     async def write_access(self, chat):
         peer = self.peer(chat)

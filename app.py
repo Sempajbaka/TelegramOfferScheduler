@@ -142,7 +142,7 @@ class Window(QMainWindow):
         self.schedule_reports = {}
         self.schedule_operation = False
         self.changes = []
-        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.4.3')
+        self.setWindowTitle('Telegram • Предложение о сотрудничестве — 4.4.4')
         self.resize(1200, 850)
         root = QWidget()
         self.setCentralWidget(root)
@@ -564,7 +564,8 @@ class Window(QMainWindow):
     def chats_page(self):
         layout = self.page('2. Группы и разрешения')
         layout.addWidget(QLabel('Выберите группы галочками. Разрешение администратора подтверждаете вы; правила Telegram API не сообщает.\n'
-                                f'Интервал = max({MIN_COOLDOWN_MINUTES} мин, slow mode, ваше ограничение) + выбранный запас (по умолчанию 60 с). Форумы и каналы исключены из MVP.'))
+                                f'«Авто по Telegram» учитывает slow mode группы с базовым минимумом {MIN_COOLDOWN_MINUTES} мин. '
+                                'К интервалу добавляется запас из настроек.'))
         self.button('Загрузить / обновить группы Telegram', lambda: self.run('dialogs'), layout)
         self.chat_search = QLineEdit()
         self.chat_search.setPlaceholderText('Поиск по названию чата…')
@@ -583,8 +584,118 @@ class Window(QMainWindow):
         self.chats.setColumnWidth(2, 110)
         self.chats.setColumnWidth(3, 150)
         layout.addWidget(self.chats)
-        self.button('Сохранить список', self.save, layout)
-        self.button('Часы публикации и чередование для выбранных групп…', self.campaign_settings, layout)
+        actions = QHBoxLayout()
+        self.button('Изменить отмеченные группы…', self.edit_selected_groups, actions)
+        self.button('Часы публикации и чередование…', self.campaign_settings, actions)
+        self.button('Сохранить список', self.save, actions)
+        layout.addLayout(actions)
+
+    def group_interval_input(self, minutes=0):
+        control = QSpinBox()
+        control.setRange(0, 10080)
+        control.setSpecialValueText('Авто по Telegram')
+        control.setValue(minutes)
+        control.setToolTip('Ручное значение задаёт минимум. Slow mode Telegram и запас тоже учитываются.')
+        return control
+
+    def edit_selected_groups(self):
+        rows = self.selected_chat_rows()
+        if not rows:
+            QMessageBox.information(self, 'Группы', 'Отметьте нужные группы в колонке «Выбрать».')
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Изменить отмеченные группы')
+        layout = QVBoxLayout(dialog)
+        hidden = sum(self.chats.isRowHidden(row) for row in rows)
+        scope = f'Отмечено групп: {len(rows)}.'
+        if hidden:
+            scope += f' В том числе скрытых поиском: {hidden}.'
+        layout.addWidget(QLabel(scope))
+        form = QFormLayout()
+        template = QComboBox()
+        template.addItem('Без изменений', None)
+        for name in self.config['templates']:
+            template.addItem(name, name)
+        form.addRow('Назначить один шаблон', template)
+        template.setToolTip('Выбор шаблона заменяет чередование в отмеченных группах.')
+
+        change_interval = QCheckBox('Изменить минимальный интервал')
+        interval = self.group_interval_input()
+        interval.setEnabled(False)
+        change_interval.toggled.connect(interval.setEnabled)
+        form.addRow(change_interval, interval)
+
+        permission = QComboBox()
+        permission.addItem('Без изменений', None)
+        permission.addItem('Подтверждаю разрешение администраторов', True)
+        permission.addItem('Снять подтверждение', False)
+        form.addRow('Разрешение', permission)
+        layout.addLayout(form)
+
+        if any(self.config['chats'].get(self.chat_key(row), {}).get('rotation') for row in rows):
+            note = QLabel('Выбор одного шаблона отключит чередование в отмеченных группах.')
+            note.setWordWrap(True)
+            note.hide()
+            template.currentIndexChanged.connect(lambda index: note.setVisible(index > 0))
+            layout.addWidget(note)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        apply_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        apply_button.setText('Применить')
+        apply_button.setEnabled(False)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def update_apply():
+            apply_button.setEnabled(template.currentIndex() > 0 or change_interval.isChecked()
+                                    or permission.currentIndex() > 0)
+
+        template.currentIndexChanged.connect(update_apply)
+        change_interval.toggled.connect(update_apply)
+        permission.currentIndexChanged.connect(update_apply)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        changes = {}
+        if template.currentIndex() > 0:
+            changes.update(template_id=template.currentData(), rotation=[])
+        if change_interval.isChecked():
+            changes['manual'] = interval.value()
+        if permission.currentIndex() > 0:
+            changes['allowed'] = permission.currentData()
+        self.apply_selected_group_settings(rows, changes)
+
+    def apply_selected_group_settings(self, rows, changes):
+        settings = dict(self.config['chats'])
+        changed_ids = {self.chat_key(row) for row in rows}
+        for row in rows:
+            settings[self.chat_key(row)] = {**self.chat_row_settings(row), **changes}
+        try:
+            save_json(self.config_path, {**self.config, 'chats': settings})
+        except OSError as exc:
+            QMessageBox.warning(self, 'Группы', f'Не удалось сохранить настройки групп: {exc}')
+            return
+
+        self.config['chats'] = settings
+        with QSignalBlocker(self.chats):
+            for row in rows:
+                if 'template_id' in changes:
+                    self.chats.cellWidget(row, 5).setCurrentText(changes['template_id'])
+                if 'manual' in changes:
+                    self.chats.cellWidget(row, 3).setValue(changes['manual'])
+                if 'allowed' in changes:
+                    state = Qt.CheckState.Checked if changes['allowed'] else Qt.CheckState.Unchecked
+                    self.chats.item(row, 2).setCheckState(state)
+
+        message = f'Настройки сохранены. Обновлено групп: {len(rows)}.'
+        if any(str(plan['chat']) in changed_ids for plan in self.plan):
+            self.plan = []
+            self.preview.setPlainText('Настройки групп изменились. Подготовьте план заново.')
+            message += ' Подготовьте план заново.'
+        self.status.setText(message)
+        self.log(message)
 
     def chat_item_changed(self, item):
         if item.column() == 0:
@@ -981,26 +1092,29 @@ class Window(QMainWindow):
                 self.queue.selectionModel().select(self.queue.model().index(i, 0), QItemSelectionModel.SelectionFlag.Deselect | QItemSelectionModel.SelectionFlag.Rows)
         self.queue_filter_status.setText(f'Показано {visible} из {len(self.queue_rows)}. Скрытые строки не участвуют в действиях.')
 
+    def selected_chat_rows(self):
+        return [row for row in range(self.chats.rowCount())
+                if self.chats.item(row, 0).checkState() == Qt.CheckState.Checked]
+
+    def chat_key(self, row):
+        return str(self.chats.item(row, 0).data(Qt.ItemDataRole.UserRole))
+
+    def chat_row_settings(self, row):
+        return {
+            **self.config['chats'].get(self.chat_key(row), {}),
+            'selected': self.chats.item(row, 0).checkState() == Qt.CheckState.Checked,
+            'allowed': self.chats.item(row, 2).checkState() == Qt.CheckState.Checked,
+            'manual': self.chats.cellWidget(row, 3).value(),
+            'rules': self.chats.item(row, 4).text(),
+            'template_id': self.chats.cellWidget(row, 5).currentText()}
+
     def selected_chats(self):
-        result = []
-        for row in range(self.chats.rowCount()):
-            item = self.chats.item(row, 0)
-            if item.checkState() == Qt.CheckState.Checked:
-                result.append({**self.config['chats'].get(str(item.data(Qt.ItemDataRole.UserRole)), {}), 'id': item.data(Qt.ItemDataRole.UserRole), 'title': self.chats.item(row, 1).text(),
-                    'allowed': self.chats.item(row, 2).checkState() == Qt.CheckState.Checked,
-                    'manual': self.chats.cellWidget(row, 3).value(), 'rules': self.chats.item(row, 4).text(),
-                    'template_id': self.chats.cellWidget(row, 5).currentText()})
-        return result
+        return [{**self.chat_row_settings(row), 'id': int(self.chat_key(row)),
+                 'title': self.chats.item(row, 1).text()} for row in self.selected_chat_rows()]
 
     def save(self):
         for row in range(self.chats.rowCount()):
-            item = self.chats.item(row, 0)
-            self.config['chats'][str(item.data(Qt.ItemDataRole.UserRole))] = {
-                **self.config['chats'].get(str(item.data(Qt.ItemDataRole.UserRole)), {}),
-                'selected': item.checkState() == Qt.CheckState.Checked,
-                'allowed': self.chats.item(row, 2).checkState() == Qt.CheckState.Checked,
-                'manual': self.chats.cellWidget(row, 3).value(), 'rules': self.chats.item(row, 4).text(),
-                'template_id': self.chats.cellWidget(row, 5).currentText()}
+            self.config['chats'][self.chat_key(row)] = self.chat_row_settings(row)
         if self.api_hash.text().strip() or (self.api_config and self.api_id.text().strip() != str(self.api_config.get('api_id'))):
             try:
                 self.application_settings.save_credentials(self.api_id.text().strip(), self.api_hash.text().strip())
@@ -1512,6 +1626,13 @@ class Window(QMainWindow):
         if 'error' in result or 'done' in result:
             title = 'Операция остановлена' if 'error' in result else 'Есть ошибки' if failed_groups else 'Операция завершена'
             self.notify_windows(title, result.get('error') or summary)
+        slow_modes = dict(result.get('slow_modes', {}))
+        slow_modes.update({r['chat']: r['slow'] for r in result.get('schedule_reports', []) if 'slow' in r})
+        if slow_modes:
+            for row in range(self.chats.rowCount()):
+                ident = int(self.chat_key(row))
+                if ident in slow_modes:
+                    self.chats.setItem(row, 6, QTableWidgetItem(str(slow_modes[ident])))
         if 'preflight' in result:
             self.preview.setPlainText('\n\n'.join(result['preflight']) or 'Выберите группы для проверки.')
             self.tabs.setCurrentWidget(self.schedule_tab)
@@ -1617,16 +1738,13 @@ class Window(QMainWindow):
                     title.setToolTip(str(chat['id']))
                     title.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                     self.chats.setItem(row, 1, title)
-                    manual = QSpinBox()
-                    manual.setRange(0, 10080)
-                    manual.setValue(saved.get('manual', MIN_COOLDOWN_MINUTES))
-                    self.chats.setCellWidget(row, 3, manual)
+                    self.chats.setCellWidget(row, 3, self.group_interval_input(saved.get('manual', 0)))
                     self.chats.setItem(row, 4, QTableWidgetItem(saved.get('rules', '')))
                     assigned = QComboBox()
                     assigned.addItems(self.config['templates'])
                     assigned.setCurrentText(saved.get('template_id', self.template.currentText()))
                     self.chats.setCellWidget(row, 5, assigned)
-                    self.chats.setItem(row, 6, QTableWidgetItem('проверка при чтении очереди'))
+                    self.chats.setItem(row, 6, QTableWidgetItem('не проверено'))
                     self.chats.setItem(row, 7, QTableWidgetItem('готов к проверке'))
                     self.chats.setItem(row, 8, QTableWidgetItem(str(chat['id'])))
                     count = chat.get('participants_count')
